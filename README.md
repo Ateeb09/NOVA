@@ -8,9 +8,10 @@ Offline voice-controlled task automation for your computer using **agentic AI**.
 - **Fully offline**: Speech-to-text (Whisper), optional LLM (Ollama), TTS (pyttsx3), OCR (Tesseract), and automation (pyautogui) run on your machine.
 - **Robust Noise Handling**: Advanced audio preprocessing that dynamically normalizes extremely quiet microphones and accurately tracks the ambient noise floor to prevent missed commands or false triggers.
 - **Fuzzy Intent Matching (Keyword Catch)**: Even if the full sentence isn't parsed perfectly or Ollama is offline, the agent will catch critical keywords to execute commands reliably.
-- **System-Wide Control**: Execute arbitrary Windows terminal commands seamlessly.
+- **System-Wide Control**: Execute arbitrary Windows terminal commands seamlessly with a built-in voice confirmation safety layer.
 - **Wide task set**:
   - **Apps**: Open Notepad, Chrome, Edge, File Explorer, Calculator, Task Manager, Settings, cmd, default shortcuts (ChatGPT, Teams, Outlook), etc.
+  - **Smart App Fallback**: If an app is not configured in `config.json` shortcuts (e.g. WhatsApp, VLC, Excel), it automatically searches the Windows Start Menu and launches it.
   - **Browser**: YouTube search, Google search, open any URL. Automatically launches Chrome fully maximized for the best viewing experience.
   - **Mouse**: Click center, move left/right, double click, right click, scroll up/down/left/right.
   - **Keyboard**: Type text, copy/paste/cut/undo. Robustly handles both single keys (`press key F5`) and complex hotkeys (`press keys alt tab`) without strict grammar requirements.
@@ -18,7 +19,7 @@ Offline voice-controlled task automation for your computer using **agentic AI**.
   - **Screen**: Read screen (OCR), take screenshot.
   - **Volume & Media**: Volume up/down, mute/unmute, play/pause, next/previous track.
   - **System**: Lock computer, sleep, shutdown, restart, time/date checking.
-  - **Terminal**: Run specific shell/powershell commands ("run command X").
+  - **Terminal**: Run specific shell/powershell commands ("run command X"). Requires voice confirmation ("yes" / "confirm") before execution.
   - **Repeat**: "Repeat last action".
   - **Microphone**: "Calibrate mic" to adjust noise floor detection.
 
