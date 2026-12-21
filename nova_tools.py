@@ -231,12 +231,20 @@ def parse_action(action: str) -> ToolCall | None:
 
 
 # ---------------- LLM prompt + JSON schema ----------------
-def llm_tool_list() -> str:
-    lines = []
-    for t in _TOOLS:
-        args = ", ".join(f'"{p}"' for p in t.params)
-        lines.append(f"- {t.name}" + (f"  (args: {args})" if args else "") + f": {t.description}")
-    return "\n".join(lines)
+def llm_tool_list(compact: bool = False) -> str:
+    """Full list (name + args + description) or compact list (~3x fewer tokens, faster on CPU)."""
+    if not compact:
+        lines = []
+        for t in _TOOLS:
+            args = ", ".join(f'"{p}"' for p in t.params)
+            lines.append(f"- {t.name}" + (f"  (args: {args})" if args else "") + f": {t.description}")
+        return "\n".join(lines)
+    simple = [t.name for t in _TOOLS if not t.params]
+    with_args = [f"{t.name}({', '.join(t.params)})" for t in _TOOLS if t.params]
+    return ("No-arg tools: " + ", ".join(simple) +
+            "\nTools with args: " + ", ".join(with_args) +
+            "\n(open app = any other installed app; snap window = move window to a screen side;"
+            " read screen = read text on screen aloud)")
 
 
 def llm_json_schema() -> dict:

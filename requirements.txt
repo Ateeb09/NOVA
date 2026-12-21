@@ -3,6 +3,8 @@
 
 # Speech-to-text (local Whisper)
 openai-whisper>=20231117
+faster-whisper>=1.0.0   # 4x faster STT on CPU (falls back to openai-whisper)
+silero-vad>=5.1         # voice activity detection (falls back to energy VAD)
 
 # Audio I/O
 sounddevice>=0.4.6

@@ -173,6 +173,118 @@ class TestSilence(unittest.TestCase):
             ollama.assert_not_called()
 
 
+class TestLatencyUpgrade(unittest.TestCase):
+    def _frames(self, audio):
+        import numpy as np
+        f = va._VAD_FRAME
+        return [audio[i:i + f].astype(np.float32) for i in range(0, len(audio) - f + 1, f)]
+
+    def test_energy_vad_cuts_silence(self):
+        import numpy as np
+        sr = 16000
+        rng = np.random.default_rng(0)
+        silence = 0.001 * rng.standard_normal(2 * sr)
+        tone = 0.2 * np.sin(2 * np.pi * 300 * np.arange(sr) / sr)
+        audio = np.concatenate([silence, tone, silence, silence])  # 1s speech inside 7s
+        with mock.patch.object(va, "_vad_model", False), \
+             mock.patch.object(va, "CALIBRATED_NOISE_FLOOR", 0.001):
+            out = va.record_utterance(max_wait=10, frame_source=self._frames(audio))
+        self.assertIsNotNone(out)
+        secs = len(out) / sr
+        self.assertTrue(1.0 <= secs <= 2.2, f"utterance {secs:.2f}s")  # speech + pre-roll + 0.7s tail
+
+    def test_energy_vad_returns_none_on_silence(self):
+        import numpy as np
+        audio = 0.001 * np.random.default_rng(1).standard_normal(16000 * 3)
+        with mock.patch.object(va, "_vad_model", False), \
+             mock.patch.object(va, "CALIBRATED_NOISE_FLOOR", 0.001):
+            self.assertIsNone(va.record_utterance(max_wait=2, frame_source=self._frames(audio)))
+
+    def test_silero_on_real_recording(self):
+        try:
+            from silero_vad import load_silero_vad  # noqa: F401
+        except Exception:
+            self.skipTest("silero-vad not installed")
+        from scipy.io import wavfile
+        p = os.path.join(HERE, "command.wav")
+        if not os.path.exists(p):
+            self.skipTest("command.wav missing")
+        sr, data = wavfile.read(p)
+        if sr != 16000:
+            self.skipTest("needs 16 kHz recording")
+        import numpy as np
+        x = data.astype(np.float32).reshape(-1)
+        if data.dtype == np.int16:
+            x /= 32768
+        old = va._vad_model
+        va._vad_model = None
+        try:
+            if not va.get_vad_model():
+                self.skipTest("Silero could not load")
+            out = va.record_utterance(max_wait=10, frame_source=self._frames(x))
+        finally:
+            va._vad_model = old
+        self.assertIsNotNone(out)
+        self.assertLess(len(out) / sr, 4.0, "VAD should keep only the spoken part")
+
+    def test_no_speech_skips_whisper(self):
+        with mock.patch.object(va, "_NO_SPEECH", True), \
+             mock.patch.object(va, "get_whisper_model") as gm:
+            self.assertEqual(va.speech_to_text(), "")
+            gm.assert_not_called()
+
+    def test_faster_whisper_gets_array_not_file(self):
+        import numpy as np
+        seg = mock.MagicMock(); seg.text = " Nova open notepad"
+        fake = mock.MagicMock(); fake.transcribe.return_value = ([seg], None)
+        audio = np.zeros(16000, dtype=np.float32)
+        with mock.patch.object(va, "_NO_SPEECH", False), mock.patch.object(va, "_LAST_AUDIO", audio), \
+             mock.patch.object(va, "_USING_FASTER", True), mock.patch.object(va, "_model", fake):
+            self.assertEqual(va.speech_to_text(), "nova open notepad")
+        self.assertIsInstance(fake.transcribe.call_args.args[0], np.ndarray)
+
+    def test_faster_whisper_crash_falls_back(self):
+        import numpy as np
+        broken = mock.MagicMock(); broken.transcribe.side_effect = TypeError("metadata_errors")
+        old_model = mock.MagicMock(); old_model.transcribe.return_value = {"text": " hello"}
+        with mock.patch.object(va, "_NO_SPEECH", False), \
+             mock.patch.object(va, "_LAST_AUDIO", np.zeros(16000, dtype=np.float32)), \
+             mock.patch.object(va, "_USING_FASTER", True), mock.patch.object(va, "_model", broken), \
+             mock.patch.object(va.whisper, "load_model", return_value=old_model, create=True):
+            self.assertEqual(va.speech_to_text(), "hello")
+            self.assertFalse(va._USING_FASTER)
+
+    def test_fast_path_skips_llm(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va, "ask_ollama") as ollama:
+            self.assertEqual(va.decide_action("Scroll down."), "scroll down")
+            self.assertEqual(va.decide_action("please open notepad"), "open notepad")
+            self.assertEqual(va.decide_action("Nova, volume up."), "volume up")
+            ollama.assert_not_called()
+
+    def test_short_commands_skip_llm(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va, "ask_ollama", return_value="") as ollama:
+            self.assertEqual(va.decide_action("very good"), "appreciate")
+            self.assertEqual(va.decide_action("open the notepad"), "open notepad")
+            ollama.assert_not_called()
+
+    def test_long_sentences_still_use_llm(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va, "ask_ollama", return_value="google search realme buds") as ollama:
+            self.assertEqual(
+                va.decide_action("can you please tell me what you know about the realme buds on google"),
+                "google search realme buds")
+            ollama.assert_called_once()
+
+    def test_fast_path_still_confirms_dangerous(self):
+        self.assertEqual(va.decide_action("shutdown"), "shutdown")
+        with mock.patch.object(va, "ask_confirmation", return_value=False), \
+             mock.patch.object(va.subprocess, "Popen") as popen:
+            self.assertEqual(va.execute_action("shutdown"), "Cancelled")
+            popen.assert_not_called()
+
+
 class TestOllamaJSON(unittest.TestCase):
     def _fake(self, response_text):
         r = mock.MagicMock()

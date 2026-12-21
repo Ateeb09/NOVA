@@ -29,6 +29,15 @@ from scipy import signal
 from scipy.io.wavfile import write
 
 import nova_tools
+import threading
+from collections import deque
+
+# Optional: faster-whisper (4x faster CPU speech-to-text)
+try:
+    from faster_whisper import WhisperModel as _FasterWhisperModel
+    _FASTER_WHISPER_AVAILABLE = True
+except Exception:
+    _FASTER_WHISPER_AVAILABLE = False
 
 # Optional: Windows volume control
 try:
@@ -66,7 +75,8 @@ except Exception:
 CONFIG_PATH = Path(__file__).parent / "config.json"
 DEFAULT_CONFIG = {
     "wake_word": "nova",
-    "ollama": {"url": "http://localhost:11434/api/generate", "model": "llama3:latest", "timeout_seconds": 20},
+    "ollama": {"url": "http://localhost:11434/api/generate", "model": "llama3:latest", "timeout_seconds": 20,
+               "keep_alive": "30m", "compact_prompt": False},
     "audio": {
         "sample_rate": 16000,
         "duration_seconds": 5,
@@ -80,6 +90,13 @@ DEFAULT_CONFIG = {
         "calibrated_at": None,
         "auto_calibrate_on_startup": False,
         "auto_calibrate_seconds": 2.0,
+        # Latency upgrade: record only while you speak (VAD) instead of a fixed window
+        "vad": True,
+        "vad_engine": "silero",          # "silero" (accurate) or "energy" (no extra deps)
+        "silence_ms": 700,               # stop recording after this much silence
+        "max_utterance_seconds": 10,
+        "wait_for_speech_seconds": 30,
+        "energy_vad_multiplier": 3.0,
     },
     "paths": {
         "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -87,6 +104,7 @@ DEFAULT_CONFIG = {
         "tesseract": r"C:\Program Files\Tesseract-OCR\tesseract.exe",
     },
     "whisper_model": "small",
+    "stt_engine": "faster-whisper",      # "faster-whisper" or "openai-whisper"
     "use_ollama": True,
     "confirm_chrome": False,
     "use_keyword_catch": True,
@@ -331,6 +349,19 @@ PATH_CHROME = config["paths"].get("chrome")
 PATH_EDGE = config["paths"].get("edge")
 PATH_TESSERACT = config["paths"].get("tesseract")
 WHISPER_MODEL_NAME = config.get("whisper_model", "base")
+STT_ENGINE = config.get("stt_engine", "faster-whisper")
+OLLAMA_KEEP_ALIVE = config["ollama"].get("keep_alive", "30m")
+OLLAMA_COMPACT_PROMPT = bool(config["ollama"].get("compact_prompt", False))
+LAST_OLLAMA_STATS: dict = {}   # timing breakdown of the last Ollama call (for bench_intent.py)
+VAD_ENABLED = bool(config["audio"].get("vad", True))
+VAD_ENGINE = config["audio"].get("vad_engine", "silero")
+SILENCE_MS = int(config["audio"].get("silence_ms", 700))
+MAX_UTTERANCE_SECONDS = float(config["audio"].get("max_utterance_seconds", 10))
+WAIT_FOR_SPEECH_SECONDS = float(config["audio"].get("wait_for_speech_seconds", 30))
+ENERGY_VAD_MULTIPLIER = float(config["audio"].get("energy_vad_multiplier", 3.0))
+_NO_SPEECH = False      # set by record_audio when nobody spoke; speech_to_text skips Whisper
+_LAST_AUDIO = None      # last recording (float32 mono) passed straight to faster-whisper
+_USING_FASTER = False
 
 # Optional Gemini API (better understanding)
 _api_cfg = config.get("api") or {}
@@ -364,9 +395,19 @@ def get_engine():
 
 
 def get_whisper_model():
-    global _model
+    global _model, _USING_FASTER
     if _model is None:
+        if STT_ENGINE == "faster-whisper" and _FASTER_WHISPER_AVAILABLE:
+            try:
+                _model = _FasterWhisperModel(WHISPER_MODEL_NAME, device="cpu", compute_type="int8")
+                _USING_FASTER = True
+                print(f"⚡ STT: faster-whisper ({WHISPER_MODEL_NAME}, int8)")
+                return _model
+            except Exception as e:
+                print("⚠️ faster-whisper failed, using openai-whisper:", e)
         _model = whisper.load_model(WHISPER_MODEL_NAME)
+        _USING_FASTER = False
+        print(f"🐢 STT: openai-whisper ({WHISPER_MODEL_NAME})")
     return _model
 
 
@@ -454,22 +495,138 @@ def preprocess_audio(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     return x.reshape(-1, 1).astype(np.float32)
 
 
-def record_audio(prompt="🎤 Speak now..."):
-    kwargs = {"samplerate": SAMPLE_RATE, "channels": 1}
-    if DEVICE_ID is not None:
-        kwargs["device"] = DEVICE_ID
+# --------------- Voice activity detection (VAD) ---------------
+_VAD_FRAME = 512          # 32 ms at 16 kHz (Silero's required frame size)
+_vad_model = None         # None = not loaded yet, False = unavailable
+
+
+def get_vad_model():
+    """Load Silero VAD once (ONNX first: works on new torch versions). False if unavailable."""
+    global _vad_model
+    if _vad_model is None:
+        _vad_model = False
+        if VAD_ENGINE == "silero" and SAMPLE_RATE == 16000:
+            try:
+                from silero_vad import load_silero_vad
+                try:
+                    _vad_model = load_silero_vad(onnx=True)
+                except Exception:
+                    _vad_model = load_silero_vad()
+                print("🎙 VAD: Silero")
+            except Exception as e:
+                print("ℹ️ Silero VAD unavailable, using energy VAD:", e)
+        if _vad_model is False:
+            print("🎙 VAD: energy (noise-floor based)")
+    return _vad_model
+
+
+def _energy_threshold() -> float:
+    floor = float(CALIBRATED_NOISE_FLOOR) if CALIBRATED_NOISE_FLOOR else 0.003
+    return max(floor * ENERGY_VAD_MULTIPLIER, 0.002)
+
+
+def is_speech_frame(frame: np.ndarray) -> bool:
+    model = get_vad_model()
+    if model:
+        import torch
+        return float(model(torch.from_numpy(frame.astype(np.float32)), SAMPLE_RATE)) > 0.5
+    x = frame - np.mean(frame)
+    return float(np.sqrt(np.mean(x ** 2))) > _energy_threshold()
+
+
+def record_utterance(max_wait: float, frame_source=None):
+    """
+    Wait for speech, record until ~SILENCE_MS of silence, return float32 mono audio.
+    Returns None if nobody spoke within max_wait seconds.
+    frame_source: optional iterable of frames (used by tests instead of the mic).
+    """
+    model = get_vad_model()
+    if model:
+        model.reset_states()
+    frames_per_sec = SAMPLE_RATE / _VAD_FRAME
+    pre_roll = deque(maxlen=int(0.3 * frames_per_sec) + 1)     # keep 300 ms before speech starts
+    start_needed = 3                                            # ~100 ms of speech to start
+    silence_limit = max(1, int(SILENCE_MS / 1000 * frames_per_sec))
+    max_frames = int(MAX_UTTERANCE_SECONDS * frames_per_sec)
+    wait_frames = int(max_wait * frames_per_sec)
+
+    def mic_frames():
+        kwargs = {"samplerate": SAMPLE_RATE, "channels": 1, "dtype": "float32", "blocksize": _VAD_FRAME}
+        if DEVICE_ID is not None:
+            kwargs["device"] = DEVICE_ID
+        with sd.InputStream(**kwargs) as stream:
+            while True:
+                block, _ = stream.read(_VAD_FRAME)
+                yield block[:, 0].copy()
+
+    voiced, started, run, silence, n = [], False, 0, 0, 0
+    for frame in (frame_source if frame_source is not None else mic_frames()):
+        n += 1
+        speech = is_speech_frame(frame)
+        if not started:
+            pre_roll.append(frame)
+            run = run + 1 if speech else 0
+            if run >= start_needed:
+                started, voiced = True, list(pre_roll)
+            elif n >= wait_frames:
+                return None
+        else:
+            voiced.append(frame)
+            silence = 0 if speech else silence + 1
+            if silence >= silence_limit or len(voiced) >= max_frames:
+                break
+    if not started:
+        return None
+    return np.concatenate(voiced).reshape(-1, 1)
+
+
+def record_audio(prompt="🎤 Speak now...", max_wait: float | None = None):
+    """Record one command. With VAD: stops when you stop talking. Without: fixed DURATION."""
+    global _NO_SPEECH, _LAST_AUDIO
     print(prompt)
-    audio = sd.rec(int(DURATION * SAMPLE_RATE), **kwargs)
-    sd.wait()
+    _NO_SPEECH = False
+    _LAST_AUDIO = None
+    if VAD_ENABLED:
+        audio = record_utterance(WAIT_FOR_SPEECH_SECONDS if max_wait is None else max_wait)
+        if audio is None:
+            _NO_SPEECH = True
+            return
+    else:
+        kwargs = {"samplerate": SAMPLE_RATE, "channels": 1}
+        if DEVICE_ID is not None:
+            kwargs["device"] = DEVICE_ID
+        audio = sd.rec(int(DURATION * SAMPLE_RATE), **kwargs)
+        sd.wait()
     if PREPROCESS_AUDIO:
         audio = preprocess_audio(audio, SAMPLE_RATE)
+    _LAST_AUDIO = np.asarray(audio, dtype=np.float32).reshape(-1)
     write(AUDIO_FILE, SAMPLE_RATE, audio)
 
 
 def speech_to_text():
-    """Transcribe audio with local Whisper."""
+    """Transcribe audio with local Whisper (faster-whisper when available)."""
+    global _model, _USING_FASTER
+    if _NO_SPEECH:
+        return ""
     m = get_whisper_model()
-    # Proper tuning to reduce noise hallucinations
+    if _USING_FASTER:
+        # Pass audio as a numpy array: no file decoding (avoids PyAV version issues, faster)
+        audio_in = _LAST_AUDIO
+        if audio_in is None:
+            from scipy.io import wavfile
+            _sr, data = wavfile.read(AUDIO_FILE)
+            audio_in = data.astype(np.float32).reshape(-1)
+            if data.dtype == np.int16:
+                audio_in /= 32768.0
+        try:
+            text = _faster_transcribe(m, audio_in)
+            print("🗣 You said:", text)
+            return text
+        except Exception as e:
+            print("⚠️ faster-whisper failed, switching to openai-whisper:", e)
+            _model, _USING_FASTER = whisper.load_model(WHISPER_MODEL_NAME), False
+            m = _model
+    # openai-whisper path (default engine or fallback)
     result = m.transcribe(
         AUDIO_FILE,
         language="en",
@@ -481,6 +638,20 @@ def speech_to_text():
     text = (result.get("text") or "").lower().strip()
     print("🗣 You said:", text)
     return text
+
+
+def _faster_transcribe(m, audio_in) -> str:
+    segments, _info = m.transcribe(
+        audio_in,
+        language="en",
+        beam_size=1,
+        temperature=0.0,
+        condition_on_previous_text=False,
+        no_speech_threshold=0.6,
+        log_prob_threshold=-1.0,
+        hotwords=WAKE_WORD,          # bias recognition toward "nova"
+    )
+    return " ".join(seg.text for seg in segments).lower().strip()
 
 
 # --------------- LLM: Ollama (local) + Gemini (cloud, optional) ---------------
@@ -525,24 +696,35 @@ def ask_gemini_llm(user_text: str) -> str:
         return ""
 
 
-def ask_ollama(user_text: str) -> str:
+def ask_ollama(user_text: str, model: str | None = None, compact: bool | None = None) -> str:
     """Ask local Ollama for a tool call as schema-constrained JSON; return a validated action string."""
     if not _REQUESTS_AVAILABLE or not USE_OLLAMA:
         return ""
-    prompt = nova_tools.LLM_PROMPT.format(tools=nova_tools.llm_tool_list(), text=user_text)
+    compact = OLLAMA_COMPACT_PROMPT if compact is None else compact
+    prompt = nova_tools.LLM_PROMPT.format(tools=nova_tools.llm_tool_list(compact), text=user_text)
     try:
         r = requests.post(
             OLLAMA_URL,
             json={
-                "model": OLLAMA_MODEL,
+                "model": model or OLLAMA_MODEL,
                 "prompt": prompt,
                 "stream": False,
                 "format": nova_tools.llm_json_schema(),
-                "options": {"temperature": 0},
+                "options": {"temperature": 0, "num_predict": 64},
+                "keep_alive": OLLAMA_KEEP_ALIVE,   # keep llama3 in RAM between commands
             },
             timeout=OLLAMA_TIMEOUT,
         )
-        raw = (r.json().get("response") or "").strip()
+        data = r.json()
+        raw = (data.get("response") or "").strip()
+        LAST_OLLAMA_STATS.clear()
+        LAST_OLLAMA_STATS.update({
+            "prompt_tokens": data.get("prompt_eval_count", 0),
+            "prompt_s": data.get("prompt_eval_duration", 0) / 1e9,
+            "gen_tokens": data.get("eval_count", 0),
+            "gen_s": data.get("eval_duration", 0) / 1e9,
+            "load_s": data.get("load_duration", 0) / 1e9,
+        })
     except Exception as e:
         print("⚠️ Ollama error:", e)
         return ""
@@ -556,6 +738,18 @@ def ask_ollama(user_text: str) -> str:
         print(f"🤷 Ollama gave no valid tool: {raw[:120]}")
         return ""
     return call.action
+
+
+def warm_up_ollama() -> None:
+    """Load the model into RAM at startup so the first command isn't slow."""
+    if not (_REQUESTS_AVAILABLE and USE_OLLAMA):
+        return
+    try:
+        requests.post(OLLAMA_URL, json={"model": OLLAMA_MODEL, "prompt": "", "keep_alive": OLLAMA_KEEP_ALIVE},
+                      timeout=120)
+        print("🔥 Ollama model warmed up")
+    except Exception as e:
+        print("⚠️ Ollama warm-up failed:", e)
 
 
 UNKNOWN_LOG = Path(__file__).parent / "unknown_commands.log"
@@ -584,7 +778,7 @@ def is_yes(reply: str) -> bool:
 def ask_confirmation(question: str) -> bool:
     get_engine().say(question)
     get_engine().runAndWait()
-    record_audio("🎤 Say yes to confirm or no to cancel...")
+    record_audio("🎤 Say yes to confirm or no to cancel...", max_wait=8)
     return is_yes(speech_to_text())
 
 
@@ -850,7 +1044,9 @@ def rule_based_intent(text: str) -> str:
             return "greet"
     if len(t.split()) <= 5:
         if any(_has(t, w) for w in ("thank you", "thanks", "appreciate", "amazing",
-                                     "good job", "great work", "awesome", "nice", "shukriya")):
+                                     "good job", "great work", "awesome", "nice", "shukriya",
+                                     "very good", "well done", "great job", "perfect", "excellent",
+                                     "badhiya", "shabash", "bahut accha")):
             return "appreciate"
 
     return "do nothing"
@@ -1024,10 +1220,28 @@ def _validated(decision: str, user_text: str) -> str:
     return call.action
 
 
+_POLITE = re.compile(r"^(?:(?:please|nova|hey|ok|okay|can you|could you)\s+)+|\s+please$")
+
+
+def _clean_command(text: str) -> str:
+    t = re.sub(r"[^\w\s.\-|]", " ", (text or "").lower())
+    t = re.sub(r"\s+", " ", t).strip().rstrip(".").strip()
+    return _POLITE.sub("", t).strip()
+
+
 def decide_action(user_text: str) -> str:
     """Gemini -> Ollama -> rules -> keyword catch. Every tier is validated by the registry."""
     if len(re.sub(r"[^\w]", "", user_text or "")) < 2:
         return "do nothing"  # silence / noise: never ask the LLM to guess
+    # Fast path: exact command phrase ("scroll down", "open notepad") skips the LLM entirely
+    fast = nova_tools.parse_action(_clean_command(user_text))
+    if fast:
+        return fast.action
+    # Short commands: trust the rules first (instant); long sentences go to the LLM
+    if len(_clean_command(user_text).split()) <= 6:
+        quick = _validated(rule_based_intent(user_text), user_text)
+        if quick:
+            return quick
     tiers = []
     if USE_GEMINI_LLM:
         tiers.append(ask_gemini_llm)
@@ -1972,6 +2186,11 @@ def main(event_callback=None):
         get_engine().say(msg)
         get_engine().runAndWait()
 
+    # Load heavy models now (in parallel) so the first command is fast
+    threading.Thread(target=warm_up_ollama, daemon=True).start()
+    get_whisper_model()
+    get_vad_model()
+
     active_mode = False
     emit('status', 'Awaiting Wake Word')
     while True:
@@ -1980,7 +2199,11 @@ def main(event_callback=None):
         else:
             record_audio(f"💤 Waiting for wake word '{WAKE_WORD}'...")
         
+        t_stt = time.perf_counter()
         user_text = speech_to_text()
+        stt_s = time.perf_counter() - t_stt
+        if not user_text:
+            continue  # nobody spoke: keep waiting quietly
 
         # Check for stop phrases (handling exact phrase or misheard split words like 'stop. nova.')
         if STOP_WAKE_WORD in user_text or (("stop" in user_text or "exit" in user_text or "quit" in user_text or "bye" in user_text) and WAKE_WORD in user_text) or user_text in ["stop", "exit", "quit"]:
@@ -2015,7 +2238,9 @@ def main(event_callback=None):
                 continue
 
         emit('transcription', {"text": user_text, "active": active_mode})
+        t_intent = time.perf_counter()
         decision = decide_action(user_text)
+        intent_s = time.perf_counter() - t_intent
         emit('decision', {'action': decision})
         print("🧠 Decided:", decision)
 
@@ -2028,7 +2253,11 @@ def main(event_callback=None):
             continue
 
         #result = execute_action(decision)
+        t_act = time.perf_counter()
         result = execute_action(decision, original_text=user_text)
+        act_s = time.perf_counter() - t_act
+        print(f"⏱ STT {stt_s:.2f}s | intent {intent_s:.2f}s | action {act_s:.2f}s | "
+              f"total {stt_s + intent_s + act_s:.2f}s after you stopped speaking")
         emit('action_result', result)
         emit('status', 'Listening...')
         print("✅ Agent:", result)
