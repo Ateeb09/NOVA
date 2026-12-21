@@ -1375,7 +1375,7 @@ def _ensure_tesseract_cmd() -> None:
         pytesseract.pytesseract.tesseract_cmd = PATH_TESSERACT
 
 
-def preprocess_image_for_ocr(img: "Image.Image") -> "Image.Image":
+def preprocess_image_for_ocr(img: "Image.Image") -> "Image.Image": # type: ignore
     """Grayscale, contrast, mild sharpen, 2× upscale — improves UI text OCR."""
     if img.mode not in ("L", "RGB"):
         img = img.convert("RGB")
@@ -1391,7 +1391,7 @@ def preprocess_image_for_ocr(img: "Image.Image") -> "Image.Image":
     return gray
 
 
-def _ocr_word_entries(img: "Image.Image", config: str) -> list[dict]:
+def _ocr_word_entries(img: "Image.Image", config: str) -> list[dict]: # type: ignore
     """Parse image_to_data into word entries with line/block for phrase matching."""
     d = pytesseract.image_to_data(img, config=config, output_type=pytesseract.Output.DICT)
     n = len(d.get("text", []))
