@@ -1,429 +1,244 @@
-document.addEventListener('DOMContentLoaded', () => {
-    // --- Mode Toggling ---
-    const minimizeBtn = document.getElementById('minimizeDashboardBtn');
-    const maximizeBtn = document.getElementById('maximizeWidgetBtn');
-    
-    if (minimizeBtn) {
-        minimizeBtn.addEventListener('click', () => {
-            document.body.classList.remove('dashboard-mode');
-            document.body.classList.add('widget-mode');
-        });
+// NOVA dashboard: live state, activity feed, typed commands, settings.
+(() => {
+    const $ = (id) => document.getElementById(id);
+    const body = document.body;
+    const WAKE = body.dataset.wake || "nova";
+
+    // ---------- Theme (remembered per browser) ----------
+    const store = {
+        get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+        set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+    };
+    const themeBtn = $("themeBtn");
+    function applyTheme(t) {
+        document.documentElement.dataset.theme = t;
+        themeBtn.textContent = t === "dark" ? "Light" : "Dark";
     }
-    
-    if (maximizeBtn) {
-        maximizeBtn.addEventListener('click', () => {
-            document.body.classList.remove('widget-mode');
-            document.body.classList.add('dashboard-mode');
-            const widgetView = document.getElementById('widget-view');
-            if (widgetView) widgetView.classList.remove('minimized');
-        });
+    applyTheme(store.get("nova-theme") ||
+        (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+    themeBtn.addEventListener("click", () => {
+        const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        applyTheme(next);
+        store.set("nova-theme", next);
+    });
+
+    // ---------- Voice line bars ----------
+    const line = $("voiceline");
+    const BAR_COUNT = Math.max(32, Math.min(150, Math.floor(line.clientWidth / 8)));
+    for (let i = 0; i < BAR_COUNT; i++) {
+        const bar = document.createElement("i");
+        const mid = 1 - Math.abs(i - BAR_COUNT / 2) / (BAR_COUNT / 2);       // taller in the middle
+        bar.style.setProperty("--i", i);
+        bar.style.setProperty("--r", (0.25 + 0.75 * mid * Math.random()).toFixed(2));
+        line.appendChild(bar);
     }
 
-    // --- Widget Minimize/Maximize Logic ---
-    const minimizeWidgetBtn = document.getElementById('minimizeWidgetBtn');
-    const miniAssistantBtn = document.getElementById('miniAssistant');
-    const widgetView = document.getElementById('widget-view');
-
-    if (minimizeWidgetBtn) {
-        minimizeWidgetBtn.addEventListener('click', () => {
-            if (widgetView) widgetView.classList.add('minimized');
-        });
+    // ---------- State ----------
+    const STATE_TEXT = {
+        sleeping: () => `Say “${WAKE}” to wake me up`,
+        listening: () => "Listening, go ahead",
+        thinking: () => "Thinking…",
+        working: (d) => d ? `Doing it: ${d}` : "Working…",
+        confirm: (d) => d || "Waiting for your yes or no",
+    };
+    function setState(state, detail) {
+        if (!STATE_TEXT[state]) state = "sleeping";
+        body.dataset.state = state;
+        const text = (state === "sleeping" && detail) ? detail : STATE_TEXT[state](detail);
+        $("heroState").textContent = text;
+        $("compactState").textContent = text;
+        if (state === "confirm") {
+            // Make the question the main thing on screen
+            const said = $("heroSaid");
+            said.classList.remove("placeholder");
+            said.textContent = detail || "Do you want me to go ahead?";
+            $("heroState").textContent = "Needs your answer";
+            const reply = $("heroReply");
+            reply.classList.remove("fail");
+            reply.textContent = "Say “yes” to go ahead or “no” to cancel.";
+            $("compactSaid").textContent = said.textContent;
+            $("compactReply").textContent = reply.textContent;
+        }
     }
 
-    let hasDraggedWidget = false;
+    // ---------- Activity + stats ----------
+    const feed = $("feed");
+    const timings = [];
+    let pendingTurn = null;
 
-    if (miniAssistantBtn) {
-        miniAssistantBtn.addEventListener('click', (e) => {
-            if (hasDraggedWidget) {
-                // If we dragged, don't trigger the click action
-                e.preventDefault();
-                e.stopPropagation();
-                hasDraggedWidget = false;
-                return;
+    const fmt = (s) => s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`;
+    const clock = () => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+    function addTurn(said, source) {
+        $("feedEmpty")?.remove();
+        const li = document.createElement("li");
+        li.className = "turn pending enter";
+        li.innerHTML = `<div class="turn-said"></div><div class="turn-meta"></div><div class="turn-reply">…</div>`;
+        li.querySelector(".turn-said").textContent = `“${said}”`;
+        const src = document.createElement("span");
+        src.className = "src";
+        src.textContent = source === "typed" ? "typed" : "spoken";
+        li.querySelector(".turn-said").appendChild(src);
+        li.querySelector(".turn-meta").textContent = clock();
+        feed.prepend(li);
+        while (feed.children.length > 50) feed.lastChild.remove();
+        return li;
+    }
+
+    function finishTurn(r) {
+        const li = pendingTurn || addTurn(r.said, r.source);
+        pendingTurn = null;
+        li.classList.remove("pending");
+        li.classList.toggle("fail", !r.ok);
+        li.querySelector(".turn-reply").textContent = r.reply || "No matching action";
+        if (r.timing && r.timing.total > 0) {
+            const sp = document.createElement("span");
+            sp.className = "speed";
+            sp.textContent = fmt(r.timing.total);
+            li.querySelector(".turn-meta").appendChild(sp);
+        }
+    }
+
+    function updateStats(r) {
+        if (r.source === "voice" && r.timing && r.timing.total > 0) timings.push(r.timing.total);
+        const count = feed.querySelectorAll(".turn").length;
+        $("statCount").textContent = count;
+        if (timings.length) {
+            const avg = timings.reduce((a, b) => a + b, 0) / timings.length;
+            $("statAvg").textContent = fmt(avg);
+            $("statBest").textContent = fmt(Math.min(...timings));
+        }
+    }
+
+    function showHeard(text) {
+        const said = $("heroSaid");
+        said.classList.remove("placeholder");
+        said.textContent = `“${text}”`;
+        $("heroReply").textContent = "";
+        $("compactSaid").textContent = `“${text}”`;
+        $("compactReply").textContent = "";
+    }
+
+    function showResult(r) {
+        const reply = $("heroReply");
+        reply.textContent = r.reply || "I don’t know how to do that yet. Try one of the suggestions.";
+        reply.classList.toggle("fail", !r.ok);
+        if (r.timing && r.timing.total > 0) {
+            const t = document.createElement("span");
+            t.className = "time";
+            t.textContent = `in ${fmt(r.timing.total)}`;
+            reply.appendChild(t);
+        }
+        $("compactReply").textContent = r.reply || "";
+    }
+
+    $("clearBtn").addEventListener("click", () => {
+        feed.innerHTML = `<li class="feed-empty" id="feedEmpty">Your commands and NOVA’s replies will show up here.</li>`;
+        pendingTurn = null;
+        timings.length = 0;
+        $("statCount").textContent = "0";
+        $("statAvg").textContent = "–";
+        $("statBest").textContent = "–";
+    });
+
+    // ---------- Live events ----------
+    const conn = $("conn");
+    function connect() {
+        const es = new EventSource("/events");
+        es.onopen = () => { conn.textContent = "Connected"; conn.className = "conn ok"; };
+        es.onerror = () => { conn.textContent = "NOVA is not running. Retrying…"; conn.className = "conn bad"; };
+        es.onmessage = (e) => {
+            let msg;
+            try { msg = JSON.parse(e.data); } catch { return; }
+            const p = msg.payload;
+            switch (msg.type) {
+                case "state": setState(p.state, p.detail); break;
+                case "heard": showHeard(p.text); pendingTurn = addTurn(p.text, p.source); break;
+                case "result": showResult(p); finishTurn(p); updateStats(p); break;
             }
-            if (widgetView) widgetView.classList.remove('minimized');
-        });
-    }
-
-    // --- DOM Elements (Dashboard) ---
-    const micRing = document.getElementById('mic-ring');
-    const modeState = document.getElementById('mode-state');
-    const currentTask = document.getElementById('current-task');
-    const wakeWordEl = document.getElementById('wake-word');
-    const stopPhraseEl = document.getElementById('stop-phrase');
-    const lastTranscription = document.getElementById('last-transcription');
-    const lastAction = document.getElementById('last-action');
-    const logContainer = document.getElementById('log-container');
-
-    // --- DOM Elements (Widget) ---
-    const widgetStatusDot = document.getElementById('widget-statusDot');
-    const widgetStatusText = document.getElementById('widget-statusText');
-    const widgetTranscriptText = document.getElementById('widget-transcriptText');
-    const widgetLogFeed = document.getElementById('widget-logFeed');
-    let agentState = 'sleeping';
-
-    function setWidgetState(state) {
-        agentState = state;
-        const stateConfig = {
-            sleeping: { dot: 'sleeping', text: 'Awaiting Wake Word' },
-            listening: { dot: 'listening', text: 'Listening…' },
-            processing: { dot: 'processing', text: 'Processing…' },
-            speaking: { dot: 'speaking', text: 'Executing…' }
         };
-        const cfg = stateConfig[state] || stateConfig.sleeping;
-        if (widgetStatusDot) widgetStatusDot.className = `status-indicator ${cfg.dot}`;
-        if (widgetStatusText) widgetStatusText.textContent = cfg.text;
     }
+    connect();
 
-    function addWidgetLog(text) {
-        if (!widgetLogFeed) return;
-        const item = document.createElement('div');
-        item.className = 'log-item new';
-        item.textContent = `› ${text}`;
-        widgetLogFeed.prepend(item);
-        setTimeout(() => item.classList.remove('new'), 200);
-        while (widgetLogFeed.children.length > 3) widgetLogFeed.removeChild(widgetLogFeed.lastChild);
-    }
-
-    // --- Setup SSE Connection ---
-    const evtSource = new EventSource("/events");
-
-    function appendLog(type, message) {
-        if (!logContainer) return;
-        const div = document.createElement('div');
-        div.className = `log-entry ${type}`;
-        const now = new Date();
-        const timeStr = now.toLocaleTimeString([], { hour12: false });
-        div.innerHTML = `<span class="timestamp">[${timeStr}]</span> ${message}`;
-        logContainer.appendChild(div);
-        logContainer.scrollTop = logContainer.scrollHeight;
-    }
-
-    evtSource.onmessage = function(event) {
+    // ---------- Typed commands ----------
+    const form = $("typeForm"), input = $("typeInput"), hint = $("typeHint");
+    async function run(text) {
+        text = text.trim();
+        if (text.length < 2) { hint.textContent = "Type a command first."; hint.classList.add("error"); return; }
+        hint.textContent = "Runs exactly like a spoken command.";
+        hint.classList.remove("error");
         try {
-            const data = JSON.parse(event.data);
-            const type = data.type;
-            const payload = data.payload;
-
-            switch(type) {
-                case 'init':
-                    if (wakeWordEl) wakeWordEl.textContent = payload.wake_word;
-                    if (stopPhraseEl) stopPhraseEl.textContent = payload.stop_phrase;
-                    appendLog('system', 'Agent Initialized.');
-                    break;
-                case 'log':
-                    appendLog('system', payload);
-                    addWidgetLog(payload);
-                    break;
-                case 'status':
-                    if (currentTask) currentTask.textContent = payload;
-                    const s = (payload || '').toLowerCase();
-                    if (s.includes('listening')) setWidgetState('listening');
-                    else if (s.includes('process')) setWidgetState('processing');
-                    else if (s.includes('speak') || s.includes('execut')) setWidgetState('speaking');
-                    else setWidgetState('sleeping');
-                    break;
-                case 'mode_switch':
-                    if (payload) {
-                        if (micRing) micRing.className = 'mic-ring active';
-                        if (modeState) {
-                            modeState.textContent = 'Listening';
-                            modeState.style.color = 'var(--accent-green)';
-                        }
-                        appendLog('system', 'WAKE WORD DETECTED - Listening...');
-                        setWidgetState('listening');
-                        addWidgetLog('Wake word detected');
-                    } else {
-                        if (micRing) micRing.className = 'mic-ring idle';
-                        if (modeState) {
-                            modeState.textContent = 'Idle';
-                            modeState.style.color = 'var(--text-primary)';
-                        }
-                        appendLog('system', 'Stop phrase detected - Idle.');
-                        setWidgetState('sleeping');
-                    }
-                    break;
-                case 'transcription':
-                    if (payload.text) {
-                        if (payload.active && lastTranscription) {
-                            lastTranscription.textContent = payload.text;
-                        }
-                        appendLog('transcription', `🗣️ "${payload.text}"`);
-                        if (widgetTranscriptText) widgetTranscriptText.innerHTML = `"${payload.text}"`;
-                    }
-                    break;
-                case 'decision':
-                    appendLog('decision', `🧠 Decided Action: ${payload.action}`);
-                    addWidgetLog(`Action: ${payload.action}`);
-                    break;
-                case 'action_result':
-                    if (lastAction) lastAction.textContent = payload;
-                    appendLog('action', `✅ Executed: ${payload}`);
-                    addWidgetLog(`Done: ${payload}`);
-                    break;
-            }
-        } catch(err) {
-            console.error("Error parsing SSE event", err);
+            const res = await fetch("/command", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ text }),
+            });
+            if (!res.ok) throw new Error((await res.json()).message || res.statusText);
+            input.value = "";
+        } catch (err) {
+            hint.textContent = `Couldn’t send the command: ${err.message}. Is NOVA running?`;
+            hint.classList.add("error");
         }
+    }
+    form.addEventListener("submit", (e) => { e.preventDefault(); run(input.value); });
+    $("chips").addEventListener("click", (e) => {
+        const chip = e.target.closest(".chip");
+        if (chip) run(chip.dataset.cmd);
+    });
+
+    // ---------- Sound settings ----------
+    let t;
+    const post = (url, payload) => {
+        clearTimeout(t);
+        t = setTimeout(() => fetch(url, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        }).catch(() => {}), 120);
     };
+    const vol = $("volume-slider"), mic = $("mic-slider");
+    vol.addEventListener("input", () => { $("vol-val").textContent = `${vol.value}%`; post("/set-volume", { volume: +vol.value }); });
+    mic.addEventListener("input", () => { $("mic-val").textContent = `${mic.value}%`; post("/set-mic", { sensitivity: +mic.value }); });
+    const muteBtn = $("mute-btn");
+    muteBtn.addEventListener("click", () => {
+        const muted = muteBtn.getAttribute("aria-pressed") !== "true";
+        muteBtn.setAttribute("aria-pressed", String(muted));
+        muteBtn.textContent = muted ? "NOVA’s voice is muted. Unmute" : "Mute NOVA’s voice";
+        fetch("/toggle-mute", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ muted }),
+        }).catch(() => {});
+    });
 
-    evtSource.onerror = function(err) {
-        console.error("EventSource failed:", err);
-        appendLog('system', 'Lost connection to backend. Retrying...');
+    // ---------- Compact view + bubble ----------
+    const setMode = (m) => {
+        body.classList.toggle("compact-mode", m === "compact");
+        body.classList.toggle("bubble-mode", m === "bubble");
     };
+    $("compactBtn").addEventListener("click", () => setMode("compact"));
+    $("expandBtn").addEventListener("click", () => setMode("full"));
+    $("shrinkBtn").addEventListener("click", () => setMode("bubble"));
 
-    // --- Audio Control Logic ---
-    const volSlider = document.getElementById('volume-slider');
-    const volVal = document.getElementById('vol-val');
-    const micSlider = document.getElementById('mic-slider');
-    const micVal = document.getElementById('mic-val');
-    const muteBtn = document.getElementById('mute-btn');
-
-    let isMuted = false;
-    let updateTimeout;
-
-    function debounceUpdate(endpoint, payload) {
-        clearTimeout(updateTimeout);
-        updateTimeout = setTimeout(() => {
-            fetch(endpoint, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            }).catch(err => console.error(`Failed to update ${endpoint}:`, err));
-        }, 100);
-    }
-
-    if (volSlider) {
-        volSlider.addEventListener('input', (e) => {
-            const val = e.target.value;
-            if (volVal) volVal.textContent = `${val}%`;
-            const percentage = val + '%';
-            volSlider.style.background = `linear-gradient(90deg, var(--accent-cyan) ${percentage}, rgba(0, 191, 255, 0.2) ${percentage})`;
-            debounceUpdate('/set-volume', { volume: parseInt(val) });
+    // Drag the compact card or the bubble; a drag never counts as a click
+    function draggable(el, handle) {
+        let sx, sy, ox, oy, moved = false, down = false;
+        handle.addEventListener("pointerdown", (e) => {
+            if (e.target.closest(".icon-btn")) return;
+            down = true; moved = false;
+            const r = el.getBoundingClientRect();
+            sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+            handle.setPointerCapture(e.pointerId);
         });
-        volSlider.dispatchEvent(new Event('input'));
-    }
-
-    if (micSlider) {
-        micSlider.addEventListener('input', (e) => {
-            const val = e.target.value;
-            if (micVal) micVal.textContent = `${val}%`;
-            const percentage = val + '%';
-            micSlider.style.background = `linear-gradient(90deg, var(--accent-orange) ${percentage}, rgba(0, 191, 255, 0.2) ${percentage})`;
-            debounceUpdate('/set-mic', { sensitivity: parseInt(val) });
+        handle.addEventListener("pointermove", (e) => {
+            if (!down) return;
+            const dx = e.clientX - sx, dy = e.clientY - sy;
+            if (Math.abs(dx) + Math.abs(dy) > 4) moved = true;
+            el.style.left = `${Math.max(0, Math.min(innerWidth - el.offsetWidth, ox + dx))}px`;
+            el.style.top = `${Math.max(0, Math.min(innerHeight - el.offsetHeight, oy + dy))}px`;
+            el.style.right = "auto";
         });
-        micSlider.dispatchEvent(new Event('input'));
+        handle.addEventListener("pointerup", () => { down = false; });
+        return () => moved;
     }
-
-    if (muteBtn) {
-        muteBtn.addEventListener('click', () => {
-            isMuted = !isMuted;
-            muteBtn.textContent = isMuted ? '🔇' : '🔊';
-            muteBtn.classList.toggle('muted', isMuted);
-            
-            fetch('/toggle-mute', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ muted: isMuted })
-            }).catch(err => console.error("Failed to toggle mute:", err));
-        });
-    }
-
-    // --- Morphing Blob Canvas ---
-    const canvas = document.getElementById('blobCanvas');
-    if (canvas) {
-        const ctx = canvas.getContext('2d');
-        const W = 210, H = 210, CX = W / 2, CY = H / 2;
-        let animFrame = 0;
-        let volumeLevel = 0;
-
-        function noise(t, freq, amp, phase) {
-            return Math.sin(t * freq + phase) * amp;
-        }
-
-        function getBlobRadius(angle, t) {
-            const base = 62;
-            const stateAmps = {
-                sleeping: [6, 3, 2, 1],
-                listening: [12, 7, 5, 3],
-                processing: [16, 10, 7, 4],
-                speaking: [14, 8, 6, 3],
-            };
-            const amps = stateAmps[agentState] || stateAmps.sleeping;
-            const speeds = {
-                sleeping: 0.4,
-                listening: 1.4,
-                processing: 2.2,
-                speaking: 1.8,
-            };
-            const speed = speeds[agentState] || 0.4;
-            const vol = volumeLevel * 18;
-
-            return (
-                base +
-                noise(angle, 2, amps[0] + vol, t * speed * 0.7) +
-                noise(angle, 3, amps[1] + vol * 0.5, t * speed * 1.1 + 1.2) +
-                noise(angle, 5, amps[2], t * speed * 1.7 + 2.4) +
-                noise(angle, 7, amps[3], t * speed * 2.3 + 3.7)
-            );
-        }
-
-        function getGradientColors() {
-            const t = animFrame * 0.008;
-            const r1 = Math.floor(80 + 40 * Math.sin(t * 0.7));
-            const g1 = Math.floor(50 + 30 * Math.sin(t * 0.5 + 1));
-            const b1 = Math.floor(200 + 55 * Math.sin(t * 0.9 + 2));
-            const r2 = Math.floor(160 + 60 * Math.sin(t * 0.6 + 3));
-            const g2 = Math.floor(30 + 20 * Math.sin(t * 0.8 + 0.5));
-            const b2 = Math.floor(200 + 55 * Math.sin(t * 1.1));
-            const r3 = Math.floor(40 + 40 * Math.sin(t * 0.4 + 1.5));
-            const g3 = Math.floor(180 + 50 * Math.sin(t * 0.6 + 2));
-            const b3 = Math.floor(230 + 25 * Math.sin(t * 0.7 + 3.5));
-            return {
-                c1: `rgb(${r1},${g1},${b1})`,
-                c2: `rgb(${r2},${g2},${b2})`,
-                c3: `rgb(${r3},${g3},${b3})`,
-            };
-        }
-
-        function drawBlob(t) {
-            ctx.clearRect(0, 0, W, H);
-            const steps = 180;
-            const pts = [];
-            for (let i = 0; i <= steps; i++) {
-                const angle = (i / steps) * Math.PI * 2;
-                const r = getBlobRadius(angle, t);
-                pts.push({ x: CX + r * Math.cos(angle), y: CY + r * Math.sin(angle) });
-            }
-
-            for (let g = 3; g >= 1; g--) {
-                ctx.save();
-                ctx.filter = `blur(${g * 7}px)`;
-                ctx.globalAlpha = 0.18 / g;
-                const colors = getGradientColors();
-                const grad = ctx.createRadialGradient(CX - 10, CY - 15, 10, CX, CY, 78);
-                grad.addColorStop(0, colors.c1);
-                grad.addColorStop(0.5, colors.c2);
-                grad.addColorStop(1, colors.c3);
-                ctx.fillStyle = grad;
-                ctx.beginPath();
-                ctx.moveTo(pts[0].x, pts[0].y);
-                for (let i = 1; i < pts.length; i++) {
-                    const p = pts[i], pp = pts[i - 1];
-                    ctx.quadraticCurveTo(pp.x, pp.y, (pp.x + p.x) / 2, (pp.y + p.y) / 2);
-                }
-                ctx.closePath();
-                ctx.fill();
-                ctx.restore();
-            }
-
-            const colors = getGradientColors();
-            const grad = ctx.createRadialGradient(CX - 18, CY - 22, 8, CX + 10, CY + 10, 82);
-            grad.addColorStop(0, colors.c1);
-            grad.addColorStop(0.38, colors.c2);
-            grad.addColorStop(0.72, `rgb(100,50,220)`);
-            grad.addColorStop(1, colors.c3);
-            ctx.globalAlpha = 0.92;
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.moveTo(pts[0].x, pts[0].y);
-            for (let i = 1; i < pts.length; i++) {
-                const p = pts[i], pp = pts[i - 1];
-                ctx.quadraticCurveTo(pp.x, pp.y, (pp.x + p.x) / 2, (pp.y + p.y) / 2);
-            }
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.globalAlpha = 0.22;
-            const sheen = ctx.createRadialGradient(CX - 22, CY - 26, 2, CX - 10, CY - 10, 55);
-            sheen.addColorStop(0, 'rgba(255,255,255,0.9)');
-            sheen.addColorStop(1, 'rgba(255,255,255,0)');
-            ctx.fillStyle = sheen;
-            ctx.beginPath();
-            ctx.moveTo(pts[0].x, pts[0].y);
-            for (let i = 1; i < pts.length; i++) {
-                const p = pts[i], pp = pts[i - 1];
-                ctx.quadraticCurveTo(pp.x, pp.y, (pp.x + p.x) / 2, (pp.y + p.y) / 2);
-            }
-            ctx.closePath();
-            ctx.fill();
-
-            ctx.globalAlpha = 0.08;
-            for (let ring = 0; ring < 3; ring++) {
-                const scale = 0.7 - ring * 0.13;
-                ctx.save();
-                ctx.translate(CX, CY);
-                ctx.scale(scale, scale);
-                ctx.translate(-CX, -CY);
-                ctx.strokeStyle = 'rgba(200,180,255,0.8)';
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.moveTo(pts[0].x, pts[0].y);
-                for (let i = 1; i < pts.length; i++) {
-                    const p = pts[i], pp = pts[i - 1];
-                    ctx.quadraticCurveTo(pp.x, pp.y, (pp.x + p.x) / 2, (pp.y + p.y) / 2);
-                }
-                ctx.closePath();
-                ctx.stroke();
-                ctx.restore();
-            }
-            ctx.globalAlpha = 1;
-        }
-
-        function animate() {
-            animFrame++;
-            const t = animFrame * 0.016;
-            drawBlob(t);
-            requestAnimationFrame(animate);
-        }
-        animate();
-    }
-
-    // --- Drag Logic ---
-    const widget = document.getElementById('widget-view');
-    let dragging = false;
-    let dragStartX = 0, dragStartY = 0;
-    let widgetStartLeft = 0, widgetStartTop = 0;
-
-    if (widget) {
-        widget.addEventListener('mousedown', e => {
-            // Allow dragging the mini assistant, but not other buttons
-            const isMini = e.target.closest('.mini-assistant');
-            if (e.target.closest('button') && !isMini) return;
-            if (e.target.closest('.mic-icon')) return;
-            
-            dragging = true;
-            hasDraggedWidget = false;
-            dragStartX = e.screenX;
-            dragStartY = e.screenY;
-            const rect = widget.getBoundingClientRect();
-            widgetStartLeft = rect.left;
-            widgetStartTop = rect.top;
-            widget.classList.add('dragging');
-            
-            // Prevent default to avoid text selection while dragging
-            if (!isMini) {
-                e.preventDefault();
-            }
-        });
-        
-        document.addEventListener('mousemove', e => {
-            if (!dragging) return;
-            const dx = e.screenX - dragStartX;
-            const dy = e.screenY - dragStartY;
-            
-            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-                hasDraggedWidget = true;
-            }
-            
-            widget.style.left = `${Math.max(0, widgetStartLeft + dx)}px`;
-            widget.style.top = `${Math.max(0, widgetStartTop + dy)}px`;
-            widget.style.right = 'auto';
-        });
-        
-        document.addEventListener('mouseup', () => {
-            dragging = false;
-            widget.classList.remove('dragging');
-        });
-    }
-});
+    draggable($("compact"), $("compactDrag"));
+    const bubble = $("bubble");
+    const bubbleMoved = draggable(bubble, bubble);
+    bubble.addEventListener("click", () => { if (!bubbleMoved()) setMode("compact"); });
+})();

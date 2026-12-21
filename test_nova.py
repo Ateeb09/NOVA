@@ -382,6 +382,58 @@ class TestPiperTTS(unittest.TestCase):
             init.assert_called_once()
 
 
+class TestDashboardBackend(unittest.TestCase):
+    def test_handle_command_emits_heard_and_result(self):
+        events = []
+        with mock.patch.object(va, "_EVENT_CB", lambda t, p: events.append((t, p))), \
+             mock.patch.object(va, "execute_action", return_value="Opening Notepad"), \
+             mock.patch.object(va, "speak"):
+            va.handle_command("open notepad", "typed")
+        types_ = [t for t, _ in events]
+        self.assertEqual(types_[0], "heard")
+        self.assertIn("result", types_)
+        result = dict(events)["result"]
+        self.assertEqual(result["reply"], "Opening Notepad")
+        self.assertTrue(result["ok"])
+        self.assertIn("total", result["timing"])
+
+    def test_unknown_command_reports_failure(self):
+        events = []
+        with mock.patch.object(va, "_EVENT_CB", lambda t, p: events.append((t, p))), \
+             mock.patch.object(va, "log_unknown_command"), mock.patch.object(va, "speak"):
+            va.handle_command("order a pizza for me", "typed")
+        self.assertFalse(dict(events)["result"]["ok"])
+
+    def test_typed_command_endpoint(self):
+        import web_app
+        c = web_app.app.test_client()
+        with mock.patch.object(web_app.voice_agent, "handle_command") as hc:
+            r = c.post("/command", json={"text": "Open Notepad"})
+            self.assertEqual(r.status_code, 200)
+            import time as _t; _t.sleep(0.1)
+            hc.assert_called_once_with("open notepad", "typed")
+        self.assertEqual(c.post("/command", json={"text": ""}).status_code, 400)
+
+    def test_every_tab_gets_every_event(self):
+        import queue, web_app
+        a, b = queue.Queue(), queue.Queue()
+        with web_app._clients_lock:
+            web_app._clients.extend([a, b])
+        try:
+            web_app.on_agent_event("heard", {"text": "hi", "source": "voice"})
+            self.assertIn("heard", a.get_nowait())
+            self.assertIn("heard", b.get_nowait())
+        finally:
+            with web_app._clients_lock:
+                web_app._clients.remove(a); web_app._clients.remove(b)
+
+    def test_page_has_no_external_requests(self):
+        with open(os.path.join(HERE, "templates", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        self.assertNotIn("http://", html)
+        self.assertNotIn("https://", html)
+
+
 class TestOllamaJSON(unittest.TestCase):
     def _fake(self, response_text):
         r = mock.MagicMock()

@@ -877,6 +877,7 @@ def is_yes(reply: str) -> bool:
 
 
 def ask_confirmation(question: str) -> bool:
+    set_state("confirm", question)
     get_engine().say(question)
     get_engine().runAndWait()
     record_audio("🎤 Say yes to confirm or no to cancel...", max_wait=8)
@@ -1375,7 +1376,7 @@ def _ensure_tesseract_cmd() -> None:
         pytesseract.pytesseract.tesseract_cmd = PATH_TESSERACT
 
 
-def preprocess_image_for_ocr(img: "Image.Image") -> "Image.Image": # type: ignore
+def preprocess_image_for_ocr(img: "Image.Image") -> "Image.Image":
     """Grayscale, contrast, mild sharpen, 2× upscale — improves UI text OCR."""
     if img.mode not in ("L", "RGB"):
         img = img.convert("RGB")
@@ -1391,7 +1392,7 @@ def preprocess_image_for_ocr(img: "Image.Image") -> "Image.Image": # type: ignor
     return gray
 
 
-def _ocr_word_entries(img: "Image.Image", config: str) -> list[dict]: # type: ignore
+def _ocr_word_entries(img: "Image.Image", config: str) -> list[dict]:
     """Parse image_to_data into word entries with line/block for phrase matching."""
     d = pytesseract.image_to_data(img, config=config, output_type=pytesseract.Output.DICT)
     n = len(d.get("text", []))
@@ -1609,6 +1610,8 @@ def execute_action(action: str, original_text: str = "") -> str:
         get_engine().runAndWait()
         
         print(f"⚠️ Agent wants to run command: {command}")
+        
+        set_state("confirm", "Say yes to confirm or no to cancel")
         record_audio()
         confirmation = speech_to_text()
         
@@ -1644,6 +1647,7 @@ def execute_action(action: str, original_text: str = "") -> str:
         get_engine().say(f"Are you sure you want to delete the file {filename}?")
         get_engine().runAndWait()
         print(f"⚠️ Agent wants to delete file: {filepath}")
+        set_state("confirm", "Say yes to confirm or no to cancel")
         record_audio()
         confirmation = speech_to_text()
         
@@ -1677,6 +1681,7 @@ def execute_action(action: str, original_text: str = "") -> str:
         get_engine().say(f"Are you sure you want to delete the folder {foldername}?")
         get_engine().runAndWait()
         print(f"⚠️ Agent wants to delete folder: {folderpath}")
+        set_state("confirm", "Say yes to confirm or no to cancel")
         record_audio()
         confirmation = speech_to_text()
         
@@ -1844,6 +1849,8 @@ def execute_action(action: str, original_text: str = "") -> str:
             get_engine().runAndWait()
             
             print(f"⚠️ Agent wants to send WhatsApp message to {contact}.")
+            
+            set_state("confirm", "Say yes to confirm or no to cancel")
             record_audio()
             confirmation = speech_to_text()
             
@@ -2252,8 +2259,69 @@ def execute_action(action: str, original_text: str = "") -> str:
     return "Sorry, I can't do that yet"
 
 
+# --------------- Events for the web dashboard ---------------
+_EVENT_CB = None                 # set by main(); web_app passes its broadcaster
+_COMMAND_LOCK = threading.Lock() # voice and typed commands never run at the same time
+
+
+def emit_event(event_type: str, payload) -> None:
+    if _EVENT_CB:
+        try:
+            _EVENT_CB(event_type, payload)
+        except Exception as e:
+            print("Event error:", e)
+
+
+def set_state(state: str, detail: str = "") -> None:
+    """state: sleeping | listening | thinking | working | confirm"""
+    emit_event("state", {"state": state, "detail": detail})
+
+
+def speak(text: str) -> None:
+    get_engine().say(text)
+    get_engine().runAndWait()
+
+
+def handle_command(user_text: str, source: str = "voice", stt_s: float = 0.0) -> str:
+    """Decide + execute one command, report it to the dashboard, speak the reply."""
+    with _COMMAND_LOCK:
+        emit_event("heard", {"text": user_text, "source": source})
+        set_state("thinking")
+        t_intent = time.perf_counter()
+        decision = decide_action(user_text)
+        intent_s = time.perf_counter() - t_intent
+        print("🧠 Decided:", decision)
+
+        if decision == "do nothing":
+            print("🛑 No action taken")
+            reply = "Sorry, I can't do that yet" if len(user_text.split()) >= 2 or source == "typed" else ""
+            emit_event("result", {"said": user_text, "action": None, "reply": reply, "ok": False,
+                                  "source": source, "timing": {"stt": stt_s, "intent": intent_s,
+                                                               "action": 0.0, "total": stt_s + intent_s}})
+            if reply:
+                speak(reply)
+            return reply
+
+        set_state("working", decision)
+        t_act = time.perf_counter()
+        result = execute_action(decision, original_text=user_text)
+        act_s = time.perf_counter() - t_act
+        total = stt_s + intent_s + act_s
+        print(f"⏱ STT {stt_s:.2f}s | intent {intent_s:.2f}s | action {act_s:.2f}s | "
+              f"total {total:.2f}s after you stopped speaking")
+        ok = not any(w in result.lower() for w in ("cancel", "fail", "can't", "not found", "not available"))
+        emit_event("result", {"said": user_text, "action": decision, "reply": result, "ok": ok,
+                              "source": source, "timing": {"stt": stt_s, "intent": intent_s,
+                                                           "action": act_s, "total": total}})
+        print("✅ Agent:", result)
+        speak(result)
+        return result
+
+
 # --------------- Main loop ---------------
 def main(event_callback=None):
+    global _EVENT_CB
+    _EVENT_CB = event_callback
     if sys.platform == "win32":
         try:
             import pythoncom
@@ -2261,36 +2329,23 @@ def main(event_callback=None):
         except Exception:
             pass
 
-    def emit(t, p):
-        if event_callback:
-            try:
-                event_callback(t, p)
-            except Exception as e:
-                print("Event error:", e)
-
-    emit('init', {'wake_word': WAKE_WORD, 'stop_phrase': STOP_WAKE_WORD})
-    emit('status', 'Initializing...')
+    emit_event('init', {'wake_word': WAKE_WORD, 'stop_phrase': STOP_WAKE_WORD})
+    set_state('sleeping', 'Starting up...')
     print("🤖 Local Voice Agent (offline task automation)")
     print("   Wake word:", WAKE_WORD)
     print("   Stop phrase:", STOP_WAKE_WORD)
-    print("   Speech: local Whisper")
     if USE_GEMINI_LLM:
         print("   Intent: Gemini", GEMINI_MODEL, "(cloud)")
     elif USE_OLLAMA:
-        print("   Intent: Ollama (local)")
+        print("   Intent: Ollama (local)", OLLAMA_MODEL)
     else:
         print("   Intent: rules + keyword catch")
-    if AUTO_CALIBRATE_ON_STARTUP:
-        print(f"   Auto calibration: enabled ({AUTO_CALIBRATE_SECONDS:.1f}s)")
-    else:
-        print("   Auto calibration: disabled")
-    print("   Press Ctrl+C to exit completely, or say 'exit agent'.\n")
+    print("   Press Ctrl+C to exit completely, or say 'stop nova'.\n")
 
     if AUTO_CALIBRATE_ON_STARTUP:
         msg = calibrate_microphone(seconds=max(0.5, AUTO_CALIBRATE_SECONDS))
         print("🔧", msg)
-        get_engine().say(msg)
-        get_engine().runAndWait()
+        speak(msg)
 
     # Load heavy models now (in parallel) so the first command is fast
     threading.Thread(target=warm_up_ollama, daemon=True).start()
@@ -2299,24 +2354,24 @@ def main(event_callback=None):
     get_engine()
 
     active_mode = False
-    emit('status', 'Awaiting Wake Word')
+    set_state('sleeping')
     while True:
         if active_mode:
             record_audio("🎤 Speak now (listening for command)...")
         else:
             record_audio(f"💤 Waiting for wake word '{WAKE_WORD}'...")
-        
+
         t_stt = time.perf_counter()
         user_text = speech_to_text()
         stt_s = time.perf_counter() - t_stt
         if not user_text:
             continue  # nobody spoke: keep waiting quietly
 
-        # Check for stop phrases (handling exact phrase or misheard split words like 'stop. nova.')
+        # Stop phrases (exact, or misheard split words like 'stop. nova.')
         if STOP_WAKE_WORD in user_text or (("stop" in user_text or "exit" in user_text or "quit" in user_text or "bye" in user_text) and WAKE_WORD in user_text) or user_text in ["stop", "exit", "quit"]:
             print("🔴 Exiting agent completely.")
-            get_engine().say("Goodbye")
-            get_engine().runAndWait()
+            set_state('sleeping', 'NOVA has stopped')
+            speak("Goodbye")
             sys.exit(0)
 
         if not active_mode:
@@ -2324,52 +2379,21 @@ def main(event_callback=None):
                 print("😴 Wake word not detected. Ignoring.")
                 continue
             active_mode = True
-            emit('mode_switch', True)
-            emit('status', 'Listening...')
-            user_text = user_text.replace(WAKE_WORD, "").strip()
+            user_text = user_text.replace(WAKE_WORD, "").strip(" ,.")
             print("🟢 Listening mode ON")
-            get_engine().say("Listening mode on")
-            get_engine().runAndWait()
-
-            # If user only said wake word, wait for next command.
+            set_state('listening')
+            speak("Listening mode on")
             if len(user_text) < 2:
-                continue
-        else:
-            if "sleep agent" in user_text or "stop listening" in user_text:
-                active_mode = False
-                emit('mode_switch', False)
-                emit('status', 'Awaiting Wake Word')
-                print("🔴 Listening mode OFF")
-                get_engine().say("Listening mode off")
-                get_engine().runAndWait()
-                continue
-
-        emit('transcription', {"text": user_text, "active": active_mode})
-        t_intent = time.perf_counter()
-        decision = decide_action(user_text)
-        intent_s = time.perf_counter() - t_intent
-        emit('decision', {'action': decision})
-        print("🧠 Decided:", decision)
-
-        if decision == "do nothing":
-            print("🛑 No action taken")
-            emit('status', 'Listening...')
-            if len(user_text.split()) >= 2:  # a real request, not noise
-                get_engine().say("Sorry, I can't do that yet")
-                get_engine().runAndWait()
+                continue  # only the wake word: wait for the command
+        elif "sleep agent" in user_text or "stop listening" in user_text:
+            active_mode = False
+            print("🔴 Listening mode OFF")
+            set_state('sleeping')
+            speak("Listening mode off")
             continue
 
-        #result = execute_action(decision)
-        t_act = time.perf_counter()
-        result = execute_action(decision, original_text=user_text)
-        act_s = time.perf_counter() - t_act
-        print(f"⏱ STT {stt_s:.2f}s | intent {intent_s:.2f}s | action {act_s:.2f}s | "
-              f"total {stt_s + intent_s + act_s:.2f}s after you stopped speaking")
-        emit('action_result', result)
-        emit('status', 'Listening...')
-        print("✅ Agent:", result)
-        get_engine().say(result)
-        get_engine().runAndWait()
+        handle_command(user_text, "voice", stt_s)
+        set_state('listening' if active_mode else 'sleeping')
 
 
 if __name__ == "__main__":

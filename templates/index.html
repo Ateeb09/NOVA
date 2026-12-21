@@ -1,179 +1,126 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Voice Agent Dashboard</title>
-    <!-- Premium Sci-Fi Fonts -->
-    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=3">
+    <title>NOVA</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=10">
 </head>
+<body data-state="sleeping" data-wake="{{ wake_word }}">
 
-<body class="dashboard-mode">
-    <!-- DASHBOARD VIEW -->
-    <div id="dashboard-view">
-        <div class="aurora-bg"></div>
-        <div class="container relative z-10">
+<!-- ================= DASHBOARD ================= -->
+<div id="dashboard" class="app">
+    <header class="topbar">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span class="brand-name">NOVA</span>
+            <span class="brand-tag">Offline voice assistant</span>
+        </div>
+        <div class="topbar-actions">
+            <span class="conn" id="conn" title="Connection to NOVA">Connecting…</span>
+            <button class="btn ghost" id="themeBtn" type="button" aria-label="Switch light or dark theme">Dark</button>
+            <button class="btn ghost" id="compactBtn" type="button">Compact view</button>
+        </div>
+    </header>
 
-            <header class="header">
-                <div class="logo-container" style="position: relative; width: 100%; display: flex; justify-content: center; align-items: center;">
-                    <span class="sparkle">✨</span>
-                    <h1>N.O.V.A <span class="gradient-text">TERMINAL</span></h1>
-                    <div style="position: absolute; right: 0;">
-                        <button id="minimizeDashboardBtn" class="mute-toggle" style="width: auto; padding: 0 15px; font-family: 'Orbitron', sans-serif; font-size: 0.8rem; letter-spacing: 0.1em;" title="Minimize to Widget">WIDGET MODE</button>
-                    </div>
-                </div>
-                <p class="subtitle">Offline Task Automation & Intelligence Hub</p>
-            </header>
+    <!-- The voice line: NOVA's state at a glance -->
+    <div class="voiceline" id="voiceline" aria-hidden="true"></div>
 
-            <div class="dashboard-grid">
+    <section class="hero" aria-live="polite">
+        <p class="hero-state" id="heroState">Say “<span class="wake">{{ wake_word }}</span>” to wake me up</p>
+        <h1 class="hero-said" id="heroSaid">Nothing yet. Say “{{ wake_word }}, open notepad” or type a command.</h1>
+        <p class="hero-reply" id="heroReply"></p>
+    </section>
 
-                <!-- Core Telemetry & Status -->
-                <div class="panel glass-panel status-panel">
-                    <div class="panel-header">
-                        <span class="icon">🎙️</span>
-                        <h2>System Status</h2>
-                    </div>
-
-                    <div class="status-indicator">
-                        <div class="jarvis-core">
-                            <div class="reactor-ring ring-1"></div>
-                            <div class="reactor-ring ring-2"></div>
-                            <div class="reactor-ring ring-3"></div>
-                            <div id="mic-ring" class="mic-ring idle">
-                                <div id="mic-icon" class="mic-icon"></div>
-                            </div>
-                        </div>
-                        <div class="status-text">
-                            <h3 id="mode-state">Idle</h3>
-                            <p id="current-task">Awaiting Wake Word</p>
-                        </div>
-                    </div>
-
-                    <div class="metrics-grid">
-                        <div class="metric">
-                            <span class="metric-label">Wake Word</span>
-                            <span class="metric-value highlight" id="wake-word">{{ wake_word }}</span>
-                        </div>
-                        <div class="metric">
-                            <span class="metric-label">Stop Phrase</span>
-                            <span class="metric-value highlight" id="stop-phrase">{{ stop_phrase }}</span>
-                        </div>
-                    </div>
-
-                    <div class="audio-control mt-3" style="margin-top: 1.5rem; padding-top: 1.5rem; border-top: 1px dashed rgba(0, 191, 255, 0.3);">
-                        <div class="panel-header" style="margin-bottom: 1.25rem; border-bottom: none; display: flex; justify-content: space-between; align-items: center;">
-                            <div style="display: flex; align-items: center; gap: 0.5rem;">
-                                <span class="icon">🎛️</span>
-                                <h3 style="font-size: 0.9rem; margin: 0; color: var(--accent-orange); text-transform: uppercase; letter-spacing: 0.15em;">Audio Control</h3>
-                            </div>
-                            <button id="mute-btn" class="mute-toggle" title="Toggle Mute">🔊</button>
-                        </div>
-                        
-                        <div class="slider-group">
-                            <div class="slider-header">
-                                <span class="slider-label">Voice Volume</span>
-                                <span class="slider-value" id="vol-val">80%</span>
-                            </div>
-                            <input type="range" id="volume-slider" min="0" max="100" value="80" class="cyber-slider">
-                        </div>
-                        
-                        <div class="slider-group mt-2" style="margin-top: 1.25rem;">
-                            <div class="slider-header">
-                                <span class="slider-label">Mic Sensitivity</span>
-                                <span class="slider-value" id="mic-val">40%</span>
-                            </div>
-                            <input type="range" id="mic-slider" min="0" max="100" value="40" class="cyber-slider">
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Live Action View -->
-                <div class="panel glass-panel action-panel">
-                    <div class="panel-header">
-                        <span class="icon">🧠</span>
-                        <h2>Live Intelligence</h2>
-                    </div>
-                    <div class="action-display">
-                        <h3 class="action-label">Last Command</h3>
-                        <div id="last-transcription" class="action-text typing-effect">Waiting for input...</div>
-                    </div>
-
-                    <div class="action-display mt-2">
-                        <h3 class="action-label">Executed Action</h3>
-                        <div id="last-action" class="action-text highlight-text">--</div>
-                    </div>
-                </div>
-
-                <!-- Console Log -->
-                <div class="panel glass-panel console-panel span-2">
-                    <div class="panel-header">
-                        <span class="icon">💻</span>
-                        <h2>Terminal Stream</h2>
-                        <span class="pulse-dot"></span>
-                    </div>
-                    <div id="log-container" class="log-container">
-                        <!-- Logs mapped here via JS -->
-                        <div class="log-entry system"><span class="timestamp">[SYSTEM]</span> Initializing SSE Connection...</div>
-                    </div>
-                </div>
-
+    <main class="columns">
+        <section class="activity" aria-labelledby="activityTitle">
+            <div class="section-head">
+                <h2 id="activityTitle">Activity</h2>
+                <button class="btn text" id="clearBtn" type="button">Clear</button>
             </div>
+            <ol class="feed" id="feed">
+                <li class="feed-empty" id="feedEmpty">Your commands and NOVA’s replies will show up here.</li>
+            </ol>
+        </section>
+
+        <aside class="side">
+            <form class="typebox" id="typeForm" autocomplete="off">
+                <label for="typeInput">Type a command</label>
+                <div class="typebox-row">
+                    <input id="typeInput" type="text" maxlength="300"
+                           placeholder="open calculator, volume badhao, search google for…">
+                    <button class="btn primary" type="submit">Run</button>
+                </div>
+                <p class="hint" id="typeHint">Runs exactly like a spoken command.</p>
+            </form>
+
+            <div class="block">
+                <h2>Try saying</h2>
+                <div class="chips" id="chips">
+                    <button type="button" class="chip" data-cmd="open notepad">open notepad</button>
+                    <button type="button" class="chip" data-cmd="volume badhao">volume badhao</button>
+                    <button type="button" class="chip" data-cmd="youtube pe lofi gaane chalao">youtube pe lofi gaane chalao</button>
+                    <button type="button" class="chip" data-cmd="what's the time">what’s the time</button>
+                    <button type="button" class="chip" data-cmd="screenshot lo">screenshot lo</button>
+                    <button type="button" class="chip" data-cmd="search google for weather in bangalore">search google for weather in bangalore</button>
+                    <button type="button" class="chip" data-cmd="scroll down">scroll down</button>
+                </div>
+                <p class="hint">Click one to run it. Shutdown, restart and deletes always ask you first.</p>
+            </div>
+
+            <div class="block">
+                <h2>This session</h2>
+                <dl class="stats">
+                    <div><dt>Commands</dt><dd id="statCount">0</dd></div>
+                    <div><dt>Avg response</dt><dd id="statAvg">–</dd></div>
+                    <div><dt>Fastest</dt><dd id="statBest">–</dd></div>
+                </dl>
+                <p class="hint">Response = time from when you stop speaking to when NOVA acts.</p>
+            </div>
+
+            <div class="block">
+                <h2>Sound</h2>
+                <div class="control">
+                    <label for="volume-slider">Voice volume <output id="vol-val">80%</output></label>
+                    <input type="range" id="volume-slider" min="0" max="100" value="80">
+                </div>
+                <div class="control">
+                    <label for="mic-slider">Mic sensitivity <output id="mic-val">40%</output></label>
+                    <input type="range" id="mic-slider" min="0" max="100" value="40">
+                </div>
+                <button class="btn ghost full" id="mute-btn" type="button" aria-pressed="false">Mute NOVA’s voice</button>
+            </div>
+
+            <div class="block quiet">
+                <h2>Voice commands</h2>
+                <dl class="phrases">
+                    <div><dt>Wake NOVA</dt><dd>“{{ wake_word }}”</dd></div>
+                    <div><dt>Pause listening</dt><dd>“stop listening”</dd></div>
+                    <div><dt>Quit NOVA</dt><dd>“{{ stop_phrase }}”</dd></div>
+                </dl>
+            </div>
+        </aside>
+    </main>
+</div>
+
+<!-- ================= COMPACT VIEW ================= -->
+<div id="compact" class="compact" role="dialog" aria-label="NOVA compact view">
+    <div class="compact-head" id="compactDrag">
+        <span class="brand-name small">NOVA</span>
+        <div>
+            <button class="icon-btn" id="shrinkBtn" type="button" aria-label="Shrink to a bubble">–</button>
+            <button class="icon-btn" id="expandBtn" type="button" aria-label="Open full dashboard">⤢</button>
         </div>
     </div>
+    <div class="orb" aria-hidden="true"><span></span></div>
+    <p class="compact-state" id="compactState">Say “{{ wake_word }}”</p>
+    <p class="compact-said" id="compactSaid"></p>
+    <p class="compact-reply" id="compactReply"></p>
+</div>
+<button id="bubble" class="bubble" type="button" aria-label="Open NOVA">
+    <span class="orb small" aria-hidden="true"><span></span></span>
+</button>
 
-    <!-- WIDGET VIEW -->
-    <div id="widget-view" class="nova-widget">
-        <div class="drag-handle" id="dragHandle"></div>
-
-        <!-- Header -->
-        <div class="widget-header">
-            <div class="brand">
-                <div class="brand-dot" id="brandDot"></div>
-                <span class="brand-name">Nova</span>
-            </div>
-            <div class="widget-header-actions">
-                <button class="icon-btn" id="minimizeWidgetBtn" title="Minimize Widget">—</button>
-                <button class="icon-btn" id="maximizeWidgetBtn" title="Restore Dashboard">❐</button>
-            </div>
-        </div>
-
-        <button class="mini-assistant" id="miniAssistant" title="Restore assistant">
-            <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                <path d="M12 1a4 4 0 0 1 4 4v6a4 4 0 0 1-8 0V5a4 4 0 0 1 4-4zm-6 9a6 6 0 0 0 12 0h2a8 8 0 0 1-7 7.938V20h3v2H8v-2h3v-3.062A8 8 0 0 1 4 10h2z" />
-            </svg>
-            <span class="mini-dot"></span>
-        </button>
-
-        <!-- Blob -->
-        <div class="blob-area">
-            <canvas id="blobCanvas" width="210" height="210"></canvas>
-            <div class="mic-icon" id="micBtn">
-                <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M12 1a4 4 0 0 1 4 4v6a4 4 0 0 1-8 0V5a4 4 0 0 1 4-4zm-6 9a6 6 0 0 0 12 0h2a8 8 0 0 1-7 7.938V20h3v2H8v-2h3v-3.062A8 8 0 0 1 4 10h2z" />
-                </svg>
-            </div>
-        </div>
-
-        <!-- Status -->
-        <div class="status-row">
-            <div class="status-indicator sleeping" id="widget-statusDot"></div>
-            <span class="status-text" id="widget-statusText">Awaiting Wake Word</span>
-        </div>
-
-        <!-- Transcript -->
-        <div class="transcript-box" style="display: block; width: 100%; text-align: center; margin-top: 10px;">
-            <div class="transcript-text" id="widget-transcriptText" style="min-height: 35px;">
-                Say <strong style="color:#a78bfa">"Nova"</strong> to wake me up...
-            </div>
-        </div>
-
-        <!-- Log -->
-        <div class="log-feed" id="widget-logFeed" style="display: flex; flex-direction: column-reverse; margin-top: auto; width: 100%; padding-top: 10px; border-top: 1px solid rgba(120, 80, 255, 0.18);"></div>
-    </div>
-
-    <script src="{{ url_for('static', filename='js/app.js') }}?v=4"></script>
+<script src="{{ url_for('static', filename='js/app.js') }}?v=10"></script>
 </body>
-
 </html>
