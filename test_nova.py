@@ -1,0 +1,291 @@
+"""
+NOVA offline test suite: tests intent pipeline + audio preprocessing + Flask routes
+without mic, Windows, Whisper, or Ollama. Run from the project folder:
+    python test_nova.py
+"""
+import sys, types, os, unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+# ---- Stub hardware / Windows-only modules (only if not importable) ----
+def _stub(name, **attrs):
+    m = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    sys.modules[name] = m
+    return m
+
+for name in ["winreg", "pyautogui", "pyttsx3", "sounddevice", "whisper"]:
+    _stub(name)  # tests never touch real mic/keyboard/speaker
+sys.modules["winreg"].HKEY_CURRENT_USER = 0
+sys.modules["pyttsx3"].init = lambda: mock.MagicMock()
+sys.modules["whisper"].load_model = lambda *_a, **_k: mock.MagicMock()
+
+import voice_agent as va
+import nova_tools
+
+# Force offline: no LLMs, deterministic rules + keyword catch only
+va.USE_OLLAMA = False
+va.USE_GEMINI_LLM = False
+
+
+class TestRuleBasedIntent(unittest.TestCase):
+    CASES = {
+        "open notepad": "open notepad",
+        "please open chrome": "open chrome",
+        "open calculator": "open calculator",
+        "open task manager": "open task manager",
+        "open whatsapp": "open app whatsapp",
+        "open app vlc": "open app vlc",
+        "scroll down": "scroll down",
+        "scroll up": "scroll up",
+        "double click": "double click",
+        "right click": "right click",
+        "type hello world": "type text hello world",
+        "press control c": "press keys ctrl c",
+        "press enter": "press keys enter",
+        "close window": "close window",
+        "minimize": "minimize window",
+        "what time is it": "what time",
+        "what's the date": "what date",
+        "volume up": "volume up",
+        "volume down": "volume down",
+        "mute": "mute volume",
+        "unmute": "unmute volume",
+        "read screen": "read screen",
+        "take a screenshot": "take screenshot",
+        "lock computer": "lock computer",
+        "next track": "next track",
+        "new tab": "new tab",
+        "create file notes.txt.": "create file notes.txt",
+        "create folder photos": "create folder photos",
+        "run command ping google.com": "run command ping google.com",
+        "search lofi music on youtube": "youtube search lofi music",
+        "youtube pe arijit songs": "youtube search arijit songs",
+        "google search python tutorial": "google search python tutorial",
+        "hello": "greet",
+        "hello nova": "greet",
+        "hello brother order pizza": "do nothing",
+        "open recycle bin": "open recycle bin",
+        "thank you": "appreciate",
+        "": "do nothing",
+    }
+
+    def test_cases(self):
+        fails = []
+        for text, expected in self.CASES.items():
+            got = va._validated(va.rule_based_intent(text), text) or "do nothing"
+            if got != expected:
+                fails.append(f"{text!r}: expected {expected!r}, got {got!r}")
+        self.assertFalse(fails, "\n" + "\n".join(fails))
+
+
+class TestKeywordCatch(unittest.TestCase):
+    def test_basic(self):
+        self.assertEqual(va.keyword_catch("uh notepad please"), "open notepad")
+        self.assertEqual(va.keyword_catch("scroll"), "scroll down")
+
+    def test_calculator_typo_is_normalized(self):
+        # KEYWORD_ACTIONS has "open0 calculator"; decide_action must fix it
+        raw = va.keyword_catch("open calculator")
+        self.assertEqual(va.normalize_decision_action(raw), "open calculator")
+
+    def test_gibberish_does_nothing(self):
+        self.assertEqual(va.keyword_catch("asdfgh qwerty"), "do nothing")
+
+
+class TestFalsePositives(unittest.TestCase):
+    """Ordinary speech must not trigger actions."""
+    CASES = {
+        "i think so": "do nothing",
+        "what is the update": "do nothing",
+        "show me the history": "do nothing",
+        "please execute the plan": "do nothing",
+        "close the deal tomorrow": "do nothing",
+        "i need to sleep": "do nothing",
+        "this is a nice weather we are having today": "do nothing",
+    }
+
+    def test_cases(self):
+        fails = [f"{t!r} -> {va.decide_action(t)!r}" for t, exp in self.CASES.items()
+                 if va.decide_action(t) != exp]
+        self.assertFalse(fails, "\n" + "\n".join(fails))
+
+
+class TestSafety(unittest.TestCase):
+    def test_keyword_catch_never_triggers_dangerous(self):
+        for word in ["shutdown", "restart", "sleep", "lock", "close", "delete", "run"]:
+            got = va.keyword_catch(f"uh {word} something")
+            call = nova_tools.parse_action(got)
+            self.assertTrue(call is None or call.tool.keyword_ok, f"{word} -> {got}")
+
+    def test_path_traversal_blocked(self):
+        for bad in ["delete folder ..", "delete folder ../..", "delete file ..\\boot.ini",
+                    "delete file c:\\windows", "create file ../x.txt"]:
+            self.assertIsNone(nova_tools.parse_action(bad), bad)
+
+    def test_llm_json_validation(self):
+        self.assertIsNone(nova_tools.build_call("format_disk", {}))
+        self.assertIsNone(nova_tools.build_call("open url", {"url": "not a url"}))
+        self.assertIsNone(nova_tools.build_call("type text", {}))
+        self.assertEqual(nova_tools.build_call("open app", {"app": "VLC"}).action, "open app VLC")
+
+    def test_risk_levels(self):
+        for name in ["shutdown", "restart", "sleep", "delete file", "delete folder",
+                     "run command", "whatsapp message"]:
+            self.assertEqual(nova_tools.TOOLS[name].risk, nova_tools.CONFIRM, name)
+
+    def test_is_yes(self):
+        self.assertTrue(va.is_yes("yes do it"))
+        self.assertTrue(va.is_yes("haan"))
+        self.assertFalse(va.is_yes("yesterday"))
+        self.assertFalse(va.is_yes("yes no wait cancel"))
+        self.assertFalse(va.is_yes("nahi"))
+        self.assertFalse(va.is_yes("what"))
+        self.assertTrue(va.is_yes("haan bhejo"))
+
+    def test_shutdown_requires_confirmation(self):
+        with mock.patch.object(va, "ask_confirmation", return_value=False) as ask, \
+             mock.patch.object(va.subprocess, "Popen") as popen:
+            self.assertEqual(va.execute_action("shutdown"), "Cancelled")
+            ask.assert_called_once()
+            popen.assert_not_called()
+
+    def test_unknown_action_not_executed(self):
+        with mock.patch.object(va, "log_unknown_command"):
+            self.assertIn("can't", va.execute_action("format c drive"))
+
+    def test_no_exec_left(self):
+        with open(os.path.join(HERE, "voice_agent.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("exec(", src)
+        self.assertNotIn("AIzaSy", src)
+
+
+class TestSilence(unittest.TestCase):
+    def test_silence_never_calls_llm(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va, "ask_ollama") as ollama:
+            for t in ["", " ", ".", "..."]:
+                self.assertEqual(va.decide_action(t), "do nothing")
+            ollama.assert_not_called()
+
+
+class TestOllamaJSON(unittest.TestCase):
+    def _fake(self, response_text):
+        r = mock.MagicMock()
+        r.json.return_value = {"response": response_text}
+        return r
+
+    def test_valid_json(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va.requests, "post", return_value=self._fake(
+                 '{"tool": "youtube search", "args": {"query": "lofi beats"}}')) as post:
+            self.assertEqual(va.ask_ollama("youtube pe lofi beats chalao"), "youtube search lofi beats")
+            self.assertIn("format", post.call_args.kwargs["json"])
+
+    def test_hallucinated_tool_rejected(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va.requests, "post", return_value=self._fake(
+                 '{"tool": "format_disk", "args": {}}')):
+            self.assertEqual(va.ask_ollama("wipe everything"), "")
+
+    def test_old_ollama_plain_text_fallback(self):
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va.requests, "post", return_value=self._fake("open notepad")):
+            self.assertEqual(va.ask_ollama("open notepad"), "open notepad")
+
+
+class TestEveryToolHasHandler(unittest.TestCase):
+    SAMPLE = {"app": "vlc", "query": "lofi", "url": "https://example.com", "contact": "ali",
+              "message": "hi", "text": "hello", "keys": "ctrl c", "phrase": "hello",
+              "name": "nova_test.txt", "command": "echo hi"}
+
+    def test_all(self):
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        missing = []
+        with mock.patch.object(va, "get_desktop_path", return_value=tmp), \
+             mock.patch.object(va, "ask_confirmation", return_value=True), \
+             mock.patch.object(va, "record_audio"), \
+             mock.patch.object(va, "speech_to_text", return_value="yes"), \
+             mock.patch.object(va, "subprocess"), mock.patch.object(va, "pyautogui"), \
+             mock.patch.object(va, "time"), mock.patch.object(va, "save_config"), \
+             mock.patch.object(va, "calibrate_microphone", return_value="ok"), \
+             mock.patch.object(va, "log_unknown_command") as log:
+            for name, tool in nova_tools.TOOLS.items():
+                action = tool.fmt().format(**{p: self.SAMPLE[p] for p in tool.params})
+                try:
+                    va.execute_action(action, action)
+                except Exception:
+                    pass  # Windows-only internals may fail here; we only check routing
+                if log.called:
+                    missing.append(name)
+                    log.reset_mock()
+        self.assertFalse(missing, f"tools with no handler: {missing}")
+
+
+class TestRegistryCoverage(unittest.TestCase):
+    def test_every_keyword_action_is_registered(self):
+        for _, action in va.KEYWORD_ACTIONS:
+            if action == "youtube search":
+                continue
+            self.assertIsNotNone(nova_tools.parse_action(action), action)
+
+
+class TestDecideActionNoLLM(unittest.TestCase):
+    def test_pipeline(self):
+        self.assertEqual(va.decide_action("open notepad"), "open notepad")
+        with mock.patch.object(va, "log_unknown_command") as log:
+            self.assertEqual(va.decide_action("asdfgh"), "do nothing")
+            log.assert_called_once()
+
+
+class TestAudioPreprocess(unittest.TestCase):
+    def test_quiet_signal_normalized(self):
+        import numpy as np
+        sr = 16000
+        t = np.arange(sr) / sr
+        x = (0.01 * np.sin(2 * np.pi * 440 * t)).astype(np.float32).reshape(-1, 1)
+        y = va.preprocess_audio(x, sr)
+        self.assertEqual(y.shape, (sr, 1))
+        self.assertGreater(float(abs(y).max()), 0.5)
+
+    def test_empty(self):
+        import numpy as np
+        self.assertEqual(va.preprocess_audio(np.zeros(0), 16000).shape, (0, 1))
+
+    def test_real_wav(self):
+        from scipy.io import wavfile
+        p = os.path.join(HERE, "command.wav")
+        if not os.path.exists(p):
+            self.skipTest("command.wav missing")
+        sr, data = wavfile.read(p)
+        y = va.preprocess_audio(data.astype("float32"), sr)
+        self.assertTrue(len(y) > 0)
+
+
+class TestFlaskRoutes(unittest.TestCase):
+    def setUp(self):
+        import web_app
+        self.c = web_app.app.test_client()
+
+    def test_index(self):
+        self.assertEqual(self.c.get("/").status_code, 200)
+
+    def test_volume(self):
+        r = self.c.post("/set-volume", json={"volume": 50})
+        self.assertEqual(r.get_json()["volume"], 0.5)
+
+    def test_mic(self):
+        r = self.c.post("/set-mic", json={"sensitivity": 100})
+        self.assertAlmostEqual(r.get_json()["multiplier"], 0.5)
+
+    def test_mute(self):
+        self.assertTrue(self.c.post("/toggle-mute", json={"muted": True}).get_json()["muted"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

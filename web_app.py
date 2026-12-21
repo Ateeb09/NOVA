@@ -74,4 +74,5 @@ def start_background_agent():
 if __name__ == "__main__":
     start_background_agent()
     # Flask app must run on main thread (or you can use Waitress/Gunicorn, but dev server is fine for local tool)
-    app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False)
+    # 127.0.0.1 = local only: never expose NOVA's controls to other devices on the network
+    app.run(host="127.0.0.1", port=5000, debug=False, use_reloader=False)

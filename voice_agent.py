@@ -28,6 +28,8 @@ import numpy as np
 from scipy import signal
 from scipy.io.wavfile import write
 
+import nova_tools
+
 # Optional: Windows volume control
 try:
     from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
@@ -90,7 +92,7 @@ DEFAULT_CONFIG = {
     "use_keyword_catch": True,
     "keyword_min_length": 2,
     "api": {
-        "gemini_api_key": 'None',
+        "gemini_api_key": None,  # set GEMINI_API_KEY env var instead
         "use_gemini_llm": False,
         "gemini_model": "gemini-1.5-flash",
         "gemini_timeout_seconds": 30,
@@ -173,11 +175,12 @@ KEYWORD_ACTIONS = [
     (["take", "screenshot"], "take screenshot"),
     (["repeat", "last"], "repeat last action"),
     (["repeat", "again"], "repeat last action"),
+    (["recycle", "bin"], "open recycle bin"),
     (["open", "notepad"], "open notepad"),
     (["open", "chrome"], "open chrome"),
     (["open", "edge"], "open edge"),
     (["open", "files"], "open files"),
-    (["open", "calculator"], "open0 calculator"),
+    (["open", "calculator"], "open calculator"),
     (["open", "task", "manager"], "open task manager"),
     (["open", "settings"], "open settings"),
     (["open", "cmd"], "open cmd"),
@@ -232,7 +235,6 @@ KEYWORD_ACTIONS = [
     (["click"], "click center"),
     (["doubleclick"], "double click"),
     (["rightclick"], "right click"),
-    (["close"], "close window"),
     (["minimize"], "minimize window"),
     (["maximize"], "maximize window"),
     (["screenshot"], "take screenshot"),
@@ -265,10 +267,6 @@ KEYWORD_ACTIONS = [
     (["date"], "what date"),
     (["calibrate"], "calibrate mic"),
     (["calibration"], "calibration status"),
-    (["lock"], "lock computer"),
-    (["sleep"], "sleep"),
-    (["shutdown"], "shutdown"),
-    (["restart"], "restart"),
     (["snap", "left"], "snap window left"),
     (["snap", "right"], "snap window right"),
     (["refresh"], "refresh"),
@@ -528,167 +526,82 @@ def ask_gemini_llm(user_text: str) -> str:
 
 
 def ask_ollama(user_text: str) -> str:
+    """Ask local Ollama for a tool call as schema-constrained JSON; return a validated action string."""
     if not _REQUESTS_AVAILABLE or not USE_OLLAMA:
         return ""
-    full_prompt = f"{INTENT_SYSTEM_PROMPT}\n\nUser command: {user_text}\n\nAction:"
+    prompt = nova_tools.LLM_PROMPT.format(tools=nova_tools.llm_tool_list(), text=user_text)
     try:
         r = requests.post(
             OLLAMA_URL,
-            json={"model": OLLAMA_MODEL, "prompt": full_prompt, "stream": False},
+            json={
+                "model": OLLAMA_MODEL,
+                "prompt": prompt,
+                "stream": False,
+                "format": nova_tools.llm_json_schema(),
+                "options": {"temperature": 0},
+            },
             timeout=OLLAMA_TIMEOUT,
         )
-        data = r.json()
-        out = (data.get("response") or "").lower().strip()
-        out = out.split("\n")[0].strip()
-        return out
+        raw = (r.json().get("response") or "").strip()
     except Exception as e:
         print("⚠️ Ollama error:", e)
         return ""
-
-#################################################################################
-#-----------------------dynamic code for asking llm-----------------------------#
-#################################################################################
-
-
-def ask_llm_for_dynamic_code(user_text: str) -> str:
-    """
-    Ask LLM to generate Python code for commands not in the hardcoded list.
-    Returns executable Python code string or empty string if failed.
-    """
-    prompt = f"""You are a Windows computer automation expert.
-The user gave this voice command: "{user_text}"
-
-Write a single Python code snippet to fulfill this on Windows.
-You can use: pyautogui, subprocess, os, time, webbrowser, keyboard shortcuts.
-
-Rules:
-- Return ONLY executable Python code, nothing else
-- No markdown, no backticks, no explanation
-- No imports needed, all libraries are already available
-- Keep it short, max 5 lines
-- If you truly cannot do it, return exactly: CANNOT_DO
-
-Examples:
-User: open spotify
-Code: subprocess.Popen(['cmd', '/c', 'start', 'spotify:'])
-
-User: move mouse to top right corner
-Code: pyautogui.moveTo(pyautogui.size()[0] - 10, 10, duration=0.5)
-
-User: type my name is nova
-Code: pyperclip.copy('my name is nova'); pyautogui.hotkey('ctrl', 'v')
-"""
-
-    # Try Gemini first
-    if USE_GEMINI_LLM and GEMINI_API_KEY and _REQUESTS_AVAILABLE:
-        try:
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}",
-                headers={"Content-Type": "application/json"},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 200},
-                },
-                timeout=GEMINI_TIMEOUT,
-            )
-            r.raise_for_status()
-            data = r.json()
-            candidates = data.get("candidates") or []
-            if candidates:
-                parts = candidates[0].get("content", {}).get("parts", [])
-                if parts:
-                    code = (parts[0].get("text") or "").strip()
-                    # Clean markdown if LLM adds it anyway
-                    code = re.sub(r"```python|```", "", code).strip()
-                    return code
-        except Exception as e:
-            print("⚠️ Gemini dynamic code error:", e)
-
-    # Try Ollama fallback
-    if USE_OLLAMA and _REQUESTS_AVAILABLE:
-        try:
-            r = requests.post(
-                OLLAMA_URL,
-                json={"model": OLLAMA_MODEL, "prompt": prompt, "stream": False},
-                timeout=OLLAMA_TIMEOUT,
-            )
-            data = r.json()
-            code = (data.get("response") or "").strip()
-            code = re.sub(r"```python|```", "", code).strip()
-            return code
-        except Exception as e:
-            print("⚠️ Ollama dynamic code error:", e)
-
-    return ""
+    try:
+        data = json.loads(raw)
+        call = nova_tools.build_call(data.get("tool", ""), data.get("args") or {})
+    except Exception:
+        # Old Ollama without JSON-schema support: treat reply as a classic action line
+        call = nova_tools.parse_action(raw.split("\n")[0])
+    if call is None:
+        print(f"🤷 Ollama gave no valid tool: {raw[:120]}")
+        return ""
+    return call.action
 
 
-def execute_dynamic_code(code: str, user_text: str) -> str:
-    """
-    Safely execute LLM-generated code with voice confirmation first.
-    """
-    if not code or code.strip() == "CANNOT_DO":
-        return "I don't know how to do that yet"
+UNKNOWN_LOG = Path(__file__).parent / "unknown_commands.log"
 
-    # Sanitiy check — block dangerous commands
-    blocked = ["rmdir", "del ", "format ", "shutil.rmtree", "os.remove",
-               "shutdown", "registry", "regedit", "sys.exit", "__import__"]
-    code_lower = code.lower()
-    for danger in blocked:
-        if danger in code_lower:
-            return f"I blocked that command for safety — it contains '{danger}'"
 
-    # Voice confirmation before executing
-    preview = code[:80] + ("..." if len(code) > 80 else "")
-    print(f"🤖 Dynamic code to run:\n{code}\n")
-    get_engine().say(f"Should I run this? {user_text}")
+def log_unknown_command(user_text: str) -> None:
+    """Record commands NOVA couldn't handle -> your backlog of tools to build next."""
+    try:
+        with open(UNKNOWN_LOG, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now().isoformat(timespec='seconds')}\t{user_text}\n")
+    except Exception:
+        pass
+
+
+YES_WORDS = {"yes", "yeah", "yep", "yup", "confirm", "confirmed", "haan", "han", "ha", "sure",
+             "proceed", "send", "bhej", "bhejo", "karo"}
+NO_WORDS = {"no", "nope", "cancel", "stop", "don't", "dont", "nahi", "mat"}
+
+
+def is_yes(reply: str) -> bool:
+    """Whole-word confirmation: 'yesterday' or 'yes... no wait' don't count."""
+    words = set(re.findall(r"[a-z']+", (reply or "").lower()))
+    return bool(words & YES_WORDS) and not (words & NO_WORDS)
+
+
+def ask_confirmation(question: str) -> bool:
+    get_engine().say(question)
     get_engine().runAndWait()
-
     record_audio("🎤 Say yes to confirm or no to cancel...")
-    confirmation = speech_to_text()
-
-    if "yes" in confirmation or "confirm" in confirmation or "do it" in confirmation:
-        try:
-            # Safe execution context — only expose needed libraries
-            exec_globals = {
-                "pyautogui": pyautogui,
-                "subprocess": subprocess,
-                "os": os,
-                "time": time,
-                "re": re,
-                "pyperclip": pyperclip if _PYPERCLIP_AVAILABLE else None,
-                "webbrowser": __import__("webbrowser"),
-                "Path": Path,
-            }
-            exec(code, exec_globals)
-            return f"Done: {user_text}"
-        except Exception as e:
-            return f"Dynamic execution failed: {e}"
-    else:
-        return "Cancelled"
-
-
-#################################################################################
-#--------------------------------------Finish------------------------------------
-#################################################################################
-
+    return is_yes(speech_to_text())
 
 
 # --------------- Rule-based fallback (offline when Ollama is down) ---------------
+def _has(t: str, phrase: str) -> bool:
+    """Whole-word / whole-phrase match (so 'cut' doesn't fire on 'execute')."""
+    phrase = phrase.strip()
+    return re.search(r"(?<![\w'])" + re.escape(phrase) + r"(?![\w'])", t) is not None
+
+
 def rule_based_intent(text: str) -> str:
     t = text.lower().strip()
     if not t or len(t) < 2:
         return "do nothing"
 
-    # Greetings
-    if "hello" in t or t == "hi" or t.startswith("hi ") or t == "hey" or t.startswith("hey ") or "greetings" in t:
-        return "greet"
-
-    # Appreciation
-    if "thank you" in t or t == "thanks" or "appreciate" in t or "amazing" in t or "good job" in t or "great work" in t or "awesome" in t or "nice" in t:
-        return "appreciate"
-
     # Files and Folders (Must be before apps so 'file' doesn't trigger 'open files')
-    t_clean = re.sub(r"[^\w\s]", "", t) # remove punctuation
+    t_clean = re.sub(r"[^\w\s.\-]", "", t).rstrip(".").strip()  # keep file extensions
     if t_clean.startswith("create file "):
         filename = t_clean.replace("create file ", "", 1).strip()
         if filename:
@@ -713,6 +626,8 @@ def rule_based_intent(text: str) -> str:
         return "open chrome"
     if re.search(r"\b(open\s+)?edge\b", t):
         return "open edge"
+    if _has(t, "recycle bin") or _has(t, "trash"):
+        return "open recycle bin"
     if re.search(r"\b(open\s+)?(files?|explorer|file\s+explorer)\b", t):
         return "open files"
     if re.search(r"\b(open\s+)?calculator\b", t):
@@ -759,12 +674,12 @@ def rule_based_intent(text: str) -> str:
         return "open app outlook"
 
     # Browser
-    if ("google" in t or "chrome" in t) and ("search" in t or "find" in t):
+    if (_has(t, "google") or _has(t, "chrome")) and (_has(t, "search") or _has(t, "find")):
         q = re.sub(r"^(.*?)(search|find)\s+(for\s+)?", "", t, flags=re.I)
         q = re.sub(r"\s+(on|in)\s+(google|chrome).*$", "", q, flags=re.I).strip()
         if q:
             return f"google search {q}"
-    if "youtube" in t and ("search" in t or "play" in t or "find" in t or "dhundo" in t):
+    if _has(t, "youtube") and (_has(t, "search") or _has(t, "play") or _has(t, "find") or _has(t, "dhundo")):
         q = re.sub(r"^(.*?)(search|play|find|dhundo)\s+(for\s+)?", "", t, flags=re.I)
         q = re.sub(r"\s+(on|in|pe)\s+youtube.*$", "", q, flags=re.I).strip()
         q = re.sub(r"^youtube\s*pe\s*", "", q, flags=re.I).strip()
@@ -782,7 +697,7 @@ def rule_based_intent(text: str) -> str:
     m_wa = re.search(r"whatsapp\s+(.+?)\s+ko\s+message\s+bhejo\s+(.+)$", t)
     if m_wa:
         return f"whatsapp message {m_wa.group(1).strip()} | {m_wa.group(2).strip()}"
-    if "open url" in t or "open website" in t or "go to" in t:
+    if _has(t, "open url") or _has(t, "open website") or _has(t, "go to"):
         url = t.replace("open url", "").replace("open website", "").replace("go to", "").strip()
         if url and len(url) > 3:
             if not url.startswith("http"):
@@ -790,58 +705,61 @@ def rule_based_intent(text: str) -> str:
             return f"open url {url}"
 
     # Mouse
-    if re.search(r"\b(scroll\s+)?down\b", t) and "scroll" in t or "scroll down" in t:
+    if re.search(r"\b(scroll\s+)?down\b", t) and _has(t, "scroll") or _has(t, "scroll down"):
         return "scroll down"
-    if "scroll up" in t:
+    if _has(t, "scroll up"):
         return "scroll up"
-    if "scroll left" in t:
+    if _has(t, "scroll left"):
         return "scroll left"
-    if "scroll right" in t:
+    if _has(t, "scroll right"):
         return "scroll right"
-    if "move mouse up" in t or "mouse up" in t:
+    if _has(t, "move mouse up") or _has(t, "mouse up"):
         return "move mouse up"
-    if "move mouse down" in t or "mouse down" in t:
+    if _has(t, "move mouse down") or _has(t, "mouse down"):
         return "move mouse down"
-    if "click center" in t or "click middle" in t or "center click" in t:
+    if _has(t, "click center") or _has(t, "click middle") or _has(t, "center click"):
         return "click center"
-    if "move left" in t or "mouse left" in t:
+    if _has(t, "move left") or _has(t, "mouse left"):
         return "move mouse left"
-    if "move right" in t or "mouse right" in t:
+    if _has(t, "move right") or _has(t, "mouse right"):
         return "move mouse right"
-    if "double click" in t:
+    if _has(t, "double click"):
         return "double click"
-    if "right click" in t:
+    if _has(t, "right click"):
         return "right click"
 
     # Keyboard / typing
-    if "type " in t and len(t) > 6:
+    if _has(t, "type ") and len(t) > 6:
         rest = t.split("type", 1)[1].strip()
         if rest and not rest.startswith("text"):
             return f"type text {rest}"
         return f"type text {rest.replace('text', '').strip()}" if rest else "do nothing"
+    m_keys = re.search(r"\bpress\s+(?:the\s+)?(?:keys?\s+)?([a-z0-9 +]+?)(?:\s+keys?)?$", t.rstrip(".!"))
+    if m_keys:
+        return f"press keys {m_keys.group(1)}"
     if re.search(r"\bpress\s+(key\s+)?(enter|tab|escape|space|backspace|delete)\b", t):
         key = re.search(r"(enter|tab|escape|space|backspace|delete)", t)
         if key:
             return f"press key {key.group(1)}"
-    if "alt f4" in t or "close window" in t or "close this" in t:
+    if _has(t, "alt f4") or _has(t, "close window") or _has(t, "close this"):
         return "close window"
-    if "minimize" in t:
+    if _has(t, "minimize"):
         return "minimize window"
-    if "maximize" in t:
+    if _has(t, "maximize"):
         return "maximize window"
     if t.startswith("run command "):
         return f"run command {t.replace('run command ', '', 1).strip()}"
-    if "snap left" in t or "snap window left" in t:
+    if _has(t, "snap left") or _has(t, "snap window left"):
         return "snap window left"
-    if "snap right" in t or "snap window right" in t:
+    if _has(t, "snap right") or _has(t, "snap window right"):
         return "snap window right"
-    if "show desktop" in t or "desktop" in t and "open" not in t:
+    if _has(t, "show desktop") or _has(t, "desktop") and not _has(t, "open"):
         return "show desktop"
-    if "task view" in t:
+    if _has(t, "task view"):
         return "task view"
-    if "next window" in t or "switch window" in t:
+    if _has(t, "next window") or _has(t, "switch window"):
         return "next window"
-    if re.search(r"\bcopy\b", t) and "paste" not in t:
+    if re.search(r"\bcopy\b", t) and not _has(t, "paste"):
         m = re.search(r"\bcopy\s+(?:the\s+)?(?:text\s+)?(.+)$", t.strip())
         if m:
             rest = m.group(1).strip()
@@ -854,74 +772,86 @@ def rule_based_intent(text: str) -> str:
             if rest and len(rest) <= 500:
                 return f"copy text {rest}"
         return "copy"
-    if "paste" in t:
+    if _has(t, "paste"):
         return "paste"
-    if "cut" in t:
+    if _has(t, "cut"):
         return "cut"
-    if "select all" in t:
+    if _has(t, "select all"):
         return "select all"
-    if "undo" in t:
+    if _has(t, "undo"):
         return "undo"
-    if "redo" in t:
+    if _has(t, "redo"):
         return "redo"
-    if "read clipboard" in t or "clipboard" in t:
+    if _has(t, "read clipboard") or _has(t, "clipboard"):
         return "read clipboard"
-    if "what time" in t or "what's the time" in t or "current time" in t:
+    if _has(t, "what time") or _has(t, "what's the time") or _has(t, "current time"):
         return "what time"
-    if "what date" in t or "what's the date" in t or "today's date" in t:
+    if _has(t, "what date") or _has(t, "what's the date") or _has(t, "today's date"):
         return "what date"
-    if "calibrate mic" in t or "microphone calibration" in t or "calibrate microphone" in t:
+    if _has(t, "calibrate mic") or _has(t, "microphone calibration") or _has(t, "calibrate microphone"):
         return "calibrate mic"
-    if "calibration status" in t or "mic status" in t:
+    if _has(t, "calibration status") or _has(t, "mic status"):
         return "calibration status"
-    if "reset calibration" in t or "clear calibration" in t:
+    if _has(t, "reset calibration") or _has(t, "clear calibration"):
         return "reset calibration"
-    if "refresh" in t or "reload" in t:
+    if _has(t, "refresh") or _has(t, "reload"):
         return "refresh"
-    if "go back" in t or "back" in t and "go" in t:
+    if _has(t, "go back") or _has(t, "back") and _has(t, "go"):
         return "go back"
-    if "go forward" in t or "forward" in t:
+    if _has(t, "go forward") or _has(t, "forward"):
         return "go forward"
-    if "new tab" in t:
+    if _has(t, "new tab"):
         return "new tab"
-    if "close tab" in t:
+    if _has(t, "close tab"):
         return "close tab"
-    if "play" in t and "pause" not in t or "play pause" in t:
+    if _has(t, "play") and not _has(t, "pause") or _has(t, "play pause"):
         return "play pause"
-    if "pause" in t and "play" not in t:
+    if _has(t, "pause") and not _has(t, "play"):
         return "play pause"
-    if "next track" in t or "next song" in t:
+    if _has(t, "next track") or _has(t, "next song"):
         return "next track"
-    if "previous track" in t or "previous song" in t or "last track" in t:
+    if _has(t, "previous track") or _has(t, "previous song") or _has(t, "last track"):
         return "previous track"
-    if "lock computer" in t or "lock pc" in t or "lock screen" in t:
+    if _has(t, "lock computer") or _has(t, "lock pc") or _has(t, "lock screen"):
         return "lock computer"
-    if "sleep" in t and "computer" in t or t.strip() == "sleep":
+    if _has(t, "sleep") and _has(t, "computer") or t.strip() == "sleep":
         return "sleep"
-    if "shutdown" in t or "shut down" in t:
+    if _has(t, "shutdown") or _has(t, "shut down"):
         return "shutdown"
-    if "restart" in t or "reboot" in t:
+    if _has(t, "restart") or _has(t, "reboot"):
         return "restart"
 
     # Screen
-    if "read screen" in t or "read the screen" in t or "what's on screen" in t:
+    if _has(t, "read screen") or _has(t, "read the screen") or _has(t, "what's on screen"):
         return "read screen"
-    if "screenshot" in t or "take screenshot" in t or "capture screen" in t:
+    if _has(t, "screenshot") or _has(t, "take screenshot") or _has(t, "capture screen"):
         return "take screenshot"
 
     # Volume
-    if re.search(r"\bvolume\s+up\b", t) or "turn up volume" in t:
+    if re.search(r"\bvolume\s+up\b", t) or _has(t, "turn up volume"):
         return "volume up"
-    if re.search(r"\bvolume\s+down\b", t) or "turn down volume" in t:
+    if re.search(r"\bvolume\s+down\b", t) or _has(t, "turn down volume"):
         return "volume down"
-    if "mute" in t and "unmute" not in t:
+    if _has(t, "mute") and not _has(t, "unmute"):
         return "mute volume"
-    if "unmute" in t:
+    if _has(t, "unmute"):
         return "unmute volume"
 
     # Repeat
-    if "repeat" in t and ("last" in t or "again" in t or "that" in t):
+    if _has(t, "repeat") and (_has(t, "last") or _has(t, "again") or _has(t, "that")):
         return "repeat last action"
+
+    # Greetings / appreciation last, so "type hello world" isn't a greeting
+    filler = {"hello", "hi", "hey", "greetings", "namaste", "nova", "bhai", "brother", "bro",
+              "there", "buddy", "good", "morning", "evening", "afternoon", "yo"}
+    leftover = [w for w in re.findall(r"[a-z']+", t) if w not in filler]
+    if len(t.split()) <= 5 and len(leftover) <= 1:
+        if any(_has(t, w) for w in ("hello", "hi", "hey", "greetings", "namaste")):
+            return "greet"
+    if len(t.split()) <= 5:
+        if any(_has(t, w) for w in ("thank you", "thanks", "appreciate", "amazing",
+                                     "good job", "great work", "awesome", "nice", "shukriya")):
+            return "appreciate"
 
     return "do nothing"
 
@@ -938,23 +868,29 @@ def _normalize_for_keywords(text: str) -> str:
 
 def keyword_catch(text: str) -> str:
     """
-    Trigger actions by spotting keywords even when the full sentence is unclear.
-    If any configured keyword (or all keywords in a phrase) appear in the transcript, return that action.
+    Last-resort fuzzy match: fires when ALL keywords of an entry appear as whole words.
+    Only tools marked keyword_ok in nova_tools can be triggered this way, so a misheard
+    word can never shut down, delete, close a window or run a command.
     """
     if not USE_KEYWORD_CATCH or not text or len(text.strip()) < KEYWORD_MIN_LEN:
         return "do nothing"
     norm = _normalize_for_keywords(text)
     if not norm:
         return "do nothing"
+    words = set(norm.split())
+    short = len(norm.split()) <= 5
     for keywords, action in KEYWORD_ACTIONS:
-        if all(kw in norm for kw in keywords):
-            # For "youtube search" from keyword catch, try to get query from text
-            if action == "youtube search":
-                rest = re.sub(r"youtube|search|play|find", "", norm, flags=re.I).strip()
-                rest = re.sub(r"\s+", " ", rest).strip()
-                if rest and len(rest) > 1:
-                    return f"youtube search {rest}"
-                return "youtube search"
+        if not all(kw in words for kw in keywords):
+            continue
+        if len(keywords) == 1 and not short:
+            continue  # single-word triggers only for short, garbled commands
+        if action == "youtube search":
+            rest = " ".join(w for w in norm.split() if w not in ("youtube", "search", "play", "find"))
+            if len(rest) > 1:
+                return f"youtube search {rest}"
+            continue
+        call = nova_tools.parse_action(action)
+        if call and call.tool.keyword_ok:
             return action
     return "do nothing"
 
@@ -1074,19 +1010,38 @@ def perform_youtube_search_input(query: str) -> None:
         break
 
 
+def _validated(decision: str, user_text: str) -> str:
+    """Normalize, then accept only actions that pass the tool registry."""
+    d = normalize_decision_action(decision, user_text)
+    if d == "youtube search":  # bare search: pull the query from what was said
+        q = extract_youtube_query(user_text)
+        d = f"youtube search {q}" if q else ""
+    call = nova_tools.parse_action(d)
+    if call is None:
+        if d and d != "do nothing":
+            print(f"🚫 Rejected invalid action: {d!r}")
+        return ""
+    return call.action
+
+
 def decide_action(user_text: str) -> str:
-    """Decide action: Gemini first, then Ollama, then rules, then keyword catch."""
-    decision = ""
+    """Gemini -> Ollama -> rules -> keyword catch. Every tier is validated by the registry."""
+    if len(re.sub(r"[^\w]", "", user_text or "")) < 2:
+        return "do nothing"  # silence / noise: never ask the LLM to guess
+    tiers = []
     if USE_GEMINI_LLM:
-        decision = ask_gemini_llm(user_text)
-    if not decision or decision.strip() == "" or "do nothing" in decision:
-        if USE_OLLAMA:
-            decision = ask_ollama(user_text)
-    if not decision or decision.strip() == "" or "do nothing" in decision:
-        decision = rule_based_intent(user_text)
-    if (not decision or decision.strip() == "" or decision == "do nothing") and USE_KEYWORD_CATCH:
-        decision = keyword_catch(user_text)
-    return normalize_decision_action(decision, user_text)
+        tiers.append(ask_gemini_llm)
+    if USE_OLLAMA:
+        tiers.append(ask_ollama)
+    tiers.append(rule_based_intent)
+    if USE_KEYWORD_CATCH:
+        tiers.append(keyword_catch)
+    for tier in tiers:
+        action = _validated(tier(user_text), user_text)
+        if action:
+            return action
+    log_unknown_command(user_text)
+    return "do nothing"
 
 
 # --------------- Screen OCR (Tesseract) ---------------
@@ -1298,6 +1253,17 @@ def execute_action(action: str, original_text: str = "") -> str:
 
     action = action.lower().strip()
 
+    # ---- Safety gate: everything must be a known, valid tool ----
+    call = nova_tools.parse_action(action)
+    if call is None:
+        log_unknown_command(original_text or action)
+        return "Sorry, I can't do that yet"
+    action = call.action
+    if call.risk == nova_tools.CONFIRM and call.tool.name not in nova_tools.SELF_CONFIRMING:
+        print(f"⚠️ Needs confirmation: {action}")
+        if not ask_confirmation(f"Are you sure you want to {action}?"):
+            return "Cancelled"
+
     if action == "greet":
         last_action = action
         return "Hello Ateeb bhai. I am Nova, your voice agent."
@@ -1326,7 +1292,7 @@ def execute_action(action: str, original_text: str = "") -> str:
         record_audio()
         confirmation = speech_to_text()
         
-        if "yes" in confirmation or "confirm" in confirmation:
+        if is_yes(confirmation):
             try:
                 subprocess.Popen(command, shell=True)
                 return f"Executed command: {command}"
@@ -1361,7 +1327,7 @@ def execute_action(action: str, original_text: str = "") -> str:
         record_audio()
         confirmation = speech_to_text()
         
-        if "yes" in confirmation or "confirm" in confirmation:
+        if is_yes(confirmation):
             try:
                 os.remove(filepath)
                 return f"Deleted file {filename}"
@@ -1394,7 +1360,7 @@ def execute_action(action: str, original_text: str = "") -> str:
         record_audio()
         confirmation = speech_to_text()
         
-        if "yes" in confirmation or "confirm" in confirmation:
+        if is_yes(confirmation):
             try:
                 shutil.rmtree(folderpath)
                 return f"Deleted folder {foldername}"
@@ -1414,7 +1380,7 @@ def execute_action(action: str, original_text: str = "") -> str:
             get_engine().say("Should I open Chrome?")
             get_engine().runAndWait()
             record_audio()
-            if "yes" not in speech_to_text():
+            if not is_yes(speech_to_text()):
                 return "Cancelled"
         if PATH_CHROME and os.path.isfile(PATH_CHROME):
             subprocess.Popen([PATH_CHROME, "--start-maximized"])
@@ -1481,6 +1447,10 @@ def execute_action(action: str, original_text: str = "") -> str:
         last_action = action
         return "Opening Documents folder"
 
+    if action == "open recycle bin":
+        subprocess.Popen(["explorer", "shell:RecycleBinFolder"])
+        last_action = action
+        return "Opening Recycle Bin"
     if "open downloads" in action:
         subprocess.Popen(["explorer", os.path.join(os.environ.get("USERPROFILE", ""), "Downloads")])
         last_action = action
@@ -1557,7 +1527,7 @@ def execute_action(action: str, original_text: str = "") -> str:
             record_audio()
             confirmation = speech_to_text()
             
-            if any(word in confirmation for word in ["haan", "yes", "send", "bhej", "karo", "ha"]):
+            if is_yes(confirmation):  # whole words; "nahi" no longer counts as "ha"
                 pyautogui.press("enter")
                 last_action = action
                 return f"Sent WhatsApp message to {contact}"
@@ -1957,18 +1927,9 @@ def execute_action(action: str, original_text: str = "") -> str:
 
     # return "i did nothing"
 
-    # ── Dynamic fallback ──────────────────────────────────────────
-    print(f"⚡ No hardcoded action matched. Trying dynamic execution for: '{action}'")
-    context = original_text if original_text else action  # ← add this
-    code = ask_llm_for_dynamic_code(context)              # ← updated
-    if code and code.strip() != "CANNOT_DO":
-        result = execute_dynamic_code(code, context)      # ← updated
-        if result and result != "Cancelled":
-            last_action = action
-        return result
-    return "I don't know how to do that"
-
-    #----end of dynamic fallback-------------------------------------
+    # Valid tool but no handler matched (shouldn't happen) -> log it
+    log_unknown_command(original_text or action)
+    return "Sorry, I can't do that yet"
 
 
 # --------------- Main loop ---------------
@@ -2061,6 +2022,9 @@ def main(event_callback=None):
         if decision == "do nothing":
             print("🛑 No action taken")
             emit('status', 'Listening...')
+            if len(user_text.split()) >= 2:  # a real request, not noise
+                get_engine().say("Sorry, I can't do that yet")
+                get_engine().runAndWait()
             continue
 
         #result = execute_action(decision)
