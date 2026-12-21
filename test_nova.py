@@ -285,6 +285,103 @@ class TestLatencyUpgrade(unittest.TestCase):
             popen.assert_not_called()
 
 
+class TestHinglish(unittest.TestCase):
+    CASES = {
+        "Notepad kholo.": "open notepad",
+        "whatsapp kholo": "open app whatsapp",
+        "volume badhao": "volume up",
+        "awaaz kam karo please": "volume down",
+        "neeche scroll karo": "scroll down",
+        "screenshot lo": "take screenshot",
+        "time kya hai": "what time",
+        "youtube pe arijit ke gaane chalao": "youtube search arijit songs",
+        "google pe weather in bangalore search karo": "google search weather in bangalore",
+        "hello world likho": "type text hello world",
+        "wapas jao": "go back",
+        "shukriya": "appreciate",
+    }
+
+    def test_hinglish_commands_without_llm(self):
+        fails = []
+        with mock.patch.object(va, "USE_OLLAMA", True), \
+             mock.patch.object(va, "ask_ollama", return_value="") as ollama:
+            for text, exp in self.CASES.items():
+                got = va.decide_action(text)
+                if got != exp:
+                    fails.append(f"{text!r}: expected {exp!r}, got {got!r}")
+            ollama.assert_not_called()
+        self.assertFalse(fails, "\n" + "\n".join(fails))
+
+    def test_english_unchanged(self):
+        import nova_hinglish
+        for t in ["open notepad", "what is the time", "scroll down"]:
+            self.assertEqual(nova_hinglish.to_english(t), t)
+
+    def test_wake_word_alias(self):
+        import nova_hinglish
+        self.assertEqual(nova_hinglish.normalize_wake_word("नोवा notepad kholo"), "nova notepad kholo")
+
+    def test_hinglish_cannot_reach_dangerous_tools_silently(self):
+        # "computer band karo" must not become shutdown without the confirmation gate
+        got = va.decide_action("computer lock karo")
+        self.assertEqual(got, "lock computer")
+        self.assertFalse(nova_tools.TOOLS["lock computer"].keyword_ok)
+
+    def test_whisper_gets_hinglish_prompt(self):
+        import numpy as np
+        fake = mock.MagicMock(); fake.transcribe.return_value = ([], None)
+        va._faster_transcribe(fake, np.zeros(16000, dtype=np.float32))
+        kw = fake.transcribe.call_args.kwargs
+        self.assertIn("kholo", kw["initial_prompt"])
+        self.assertEqual(kw["language"], "en")
+
+    def test_auto_language_retries_english_on_misdetection(self):
+        import numpy as np
+        info = mock.MagicMock(); info.language = "cy"   # Welsh misdetection
+        fake = mock.MagicMock(); fake.transcribe.return_value = ([], info)
+        with mock.patch.object(va, "STT_LANGUAGE", "auto"):
+            va._faster_transcribe(fake, np.zeros(16000, dtype=np.float32))
+        self.assertEqual(fake.transcribe.call_count, 2)
+        self.assertEqual(fake.transcribe.call_args.kwargs["language"], "en")
+
+
+class TestPiperTTS(unittest.TestCase):
+    def _fake_voice(self):
+        import numpy as np
+        chunk = mock.MagicMock(); chunk.audio_float_array = np.full(100, 0.5, dtype=np.float32)
+        chunk.sample_rate = 22050
+        voice = mock.MagicMock(); voice.synthesize.return_value = [chunk, chunk]
+        return voice
+
+    def test_say_and_play_with_volume(self):
+        eng = va.PiperEngine(self._fake_voice())
+        eng.setProperty("volume", 0.5)
+        with mock.patch.object(va.sd, "play", create=True) as play, \
+             mock.patch.object(va.sd, "wait", create=True):
+            eng.say("Hello Ateeb")
+            eng.runAndWait()
+        audio, sr = play.call_args.args
+        self.assertEqual(len(audio), 200)
+        self.assertAlmostEqual(float(audio.max()), 0.25)
+        self.assertEqual(sr, 22050)
+
+    def test_muted_plays_nothing(self):
+        eng = va.PiperEngine(self._fake_voice())
+        eng.setProperty("volume", 0.0)
+        with mock.patch.object(va.sd, "play", create=True) as play, \
+             mock.patch.object(va.sd, "wait", create=True):
+            eng.say("hi"); eng.runAndWait()
+        play.assert_not_called()
+
+    def test_missing_voice_falls_back_to_pyttsx3(self):
+        import tempfile, pathlib
+        with mock.patch.object(va, "TTS_ENGINE", "piper"), \
+             mock.patch.object(va, "TTS_VOICES_DIR", pathlib.Path(tempfile.mkdtemp())), \
+             mock.patch.object(va.pyttsx3, "init", return_value="PYTTSX3") as init:
+            self.assertEqual(va._create_engine(), "PYTTSX3")
+            init.assert_called_once()
+
+
 class TestOllamaJSON(unittest.TestCase):
     def _fake(self, response_text):
         r = mock.MagicMock()

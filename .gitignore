@@ -6,3 +6,6 @@ env/
 *.wav
 *.png
 config.json
+
+voices/
+unknown_commands.log

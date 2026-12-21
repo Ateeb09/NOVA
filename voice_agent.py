@@ -29,6 +29,7 @@ from scipy import signal
 from scipy.io.wavfile import write
 
 import nova_tools
+import nova_hinglish
 import threading
 from collections import deque
 
@@ -75,7 +76,7 @@ except Exception:
 CONFIG_PATH = Path(__file__).parent / "config.json"
 DEFAULT_CONFIG = {
     "wake_word": "nova",
-    "ollama": {"url": "http://localhost:11434/api/generate", "model": "llama3:latest", "timeout_seconds": 20,
+    "ollama": {"url": "http://127.0.0.1:11434/api/generate", "model": "llama3:latest", "timeout_seconds": 20,
                "keep_alive": "30m", "compact_prompt": False},
     "audio": {
         "sample_rate": 16000,
@@ -105,6 +106,14 @@ DEFAULT_CONFIG = {
     },
     "whisper_model": "small",
     "stt_engine": "faster-whisper",      # "faster-whisper" or "openai-whisper"
+    "stt_language": "en",                # "en" (+ Hinglish hint, Roman script) or "auto" (en/hi detection)
+    "hinglish": True,                    # understand "notepad kholo", "volume badhao", ...
+    "tts": {
+        "engine": "piper",               # "piper" (natural, offline) or "pyttsx3" (robotic)
+        "voice": "en_US-lessac-medium",  # file voices/<voice>.onnx (+ .onnx.json)
+        "voices_dir": "voices",
+        "speed": 1.0,                    # >1 faster, <1 slower
+    },
     "use_ollama": True,
     "confirm_chrome": False,
     "use_keyword_catch": True,
@@ -350,6 +359,14 @@ PATH_EDGE = config["paths"].get("edge")
 PATH_TESSERACT = config["paths"].get("tesseract")
 WHISPER_MODEL_NAME = config.get("whisper_model", "base")
 STT_ENGINE = config.get("stt_engine", "faster-whisper")
+STT_LANGUAGE = config.get("stt_language", "en")
+HINGLISH = bool(config.get("hinglish", True))
+_tts_cfg = config.get("tts") or {}
+TTS_ENGINE = _tts_cfg.get("engine", "piper")
+TTS_VOICE = _tts_cfg.get("voice", "en_US-lessac-medium")
+TTS_VOICES_DIR = Path(__file__).parent / _tts_cfg.get("voices_dir", "voices")
+TTS_SPEED = float(_tts_cfg.get("speed", 1.0))
+WHISPER_PROMPT = nova_hinglish.WHISPER_HINT if HINGLISH else None
 OLLAMA_KEEP_ALIVE = config["ollama"].get("keep_alive", "30m")
 OLLAMA_COMPACT_PROMPT = bool(config["ollama"].get("compact_prompt", False))
 LAST_OLLAMA_STATS: dict = {}   # timing breakdown of the last Ollama call (for bench_intent.py)
@@ -386,10 +403,83 @@ _model = None
 _volume_interface = None
 
 
+class PiperEngine:
+    """Natural offline TTS (Piper) with the same interface NOVA uses from pyttsx3."""
+
+    def __init__(self, voice):
+        self.voice = voice
+        self.volume = 1.0
+        self._queue = []
+
+    @classmethod
+    def load(cls, model_path: Path):
+        try:
+            from piper_tts import PiperVoice
+        except ImportError:
+            from piper import PiperVoice  # older piper-tts versions
+        return cls(PiperVoice.load(str(model_path)))
+
+    def setProperty(self, name, value):
+        if name == "volume":
+            self.volume = float(value)
+
+    def getProperty(self, name):
+        return self.volume if name == "volume" else None
+
+    def say(self, text):
+        if text:
+            self._queue.append(str(text))
+
+    def stop(self):
+        self._queue.clear()
+        sd.stop()
+
+    def _synth(self, text):
+        cfg = None
+        try:
+            from piper_tts.config import SynthesisConfig
+            cfg = SynthesisConfig(length_scale=1.0 / max(TTS_SPEED, 0.1))
+        except Exception:
+            pass
+        chunks = list(self.voice.synthesize(text, cfg) if cfg else self.voice.synthesize(text))
+        if not chunks:
+            return None, 22050
+        audio = np.concatenate([c.audio_float_array for c in chunks]).astype(np.float32)
+        return audio, chunks[0].sample_rate
+
+    def runAndWait(self):
+        queue, self._queue = self._queue, []
+        for text in queue:
+            if self.volume <= 0:
+                continue
+            audio, sr = self._synth(text)
+            if audio is not None and audio.size:
+                sd.play(np.clip(audio * self.volume, -1.0, 1.0), sr)
+                sd.wait()
+
+
+def _create_engine():
+    if TTS_ENGINE == "piper":
+        model = TTS_VOICES_DIR / f"{TTS_VOICE}.onnx"
+        if model.exists():
+            try:
+                eng = PiperEngine.load(model)
+                print(f"🗣 TTS: Piper ({TTS_VOICE})")
+                return eng
+            except Exception as e:
+                print("⚠️ Piper failed to load, using pyttsx3:", e)
+        else:
+            print(f"ℹ️ Piper voice not found at {model}. Download it with:\n"
+                  f"   python -m piper_tts.download_voices {TTS_VOICE} --download-dir {TTS_VOICES_DIR}\n"
+                  "   Using pyttsx3 for now.")
+    print("🗣 TTS: pyttsx3")
+    return pyttsx3.init()
+
+
 def get_engine():
     global _engine
     if _engine is None:
-        _engine = pyttsx3.init()
+        _engine = _create_engine()
     _engine.setProperty('volume', 0.0 if IS_MUTED else TTS_VOLUME)
     return _engine
 
@@ -619,7 +709,7 @@ def speech_to_text():
             if data.dtype == np.int16:
                 audio_in /= 32768.0
         try:
-            text = _faster_transcribe(m, audio_in)
+            text = nova_hinglish.normalize_wake_word(_faster_transcribe(m, audio_in), WAKE_WORD)
             print("🗣 You said:", text)
             return text
         except Exception as e:
@@ -629,21 +719,32 @@ def speech_to_text():
     # openai-whisper path (default engine or fallback)
     result = m.transcribe(
         AUDIO_FILE,
-        language="en",
+        language=None if STT_LANGUAGE == "auto" else STT_LANGUAGE,
+        initial_prompt=WHISPER_PROMPT,
         condition_on_previous_text=False,
         no_speech_threshold=0.6,
         logprob_threshold=-1.0,
         temperature=0.0
     )
-    text = (result.get("text") or "").lower().strip()
+    text = nova_hinglish.normalize_wake_word((result.get("text") or "").lower().strip(), WAKE_WORD)
     print("🗣 You said:", text)
     return text
 
 
 def _faster_transcribe(m, audio_in) -> str:
-    segments, _info = m.transcribe(
+    lang = None if STT_LANGUAGE == "auto" else STT_LANGUAGE
+    segments, info = _faster_call(m, audio_in, lang)
+    if lang is None and getattr(info, "language", "en") not in ("en", "hi"):
+        # short clips are sometimes mis-detected (e.g. as Welsh): retry as English
+        segments, info = _faster_call(m, audio_in, "en")
+    return " ".join(seg.text for seg in segments).lower().strip()
+
+
+def _faster_call(m, audio_in, lang):
+    return m.transcribe(
         audio_in,
-        language="en",
+        language=lang,
+        initial_prompt=WHISPER_PROMPT,
         beam_size=1,
         temperature=0.0,
         condition_on_previous_text=False,
@@ -651,7 +752,6 @@ def _faster_transcribe(m, audio_in) -> str:
         log_prob_threshold=-1.0,
         hotwords=WAKE_WORD,          # bias recognition toward "nova"
     )
-    return " ".join(seg.text for seg in segments).lower().strip()
 
 
 # --------------- LLM: Ollama (local) + Gemini (cloud, optional) ---------------
@@ -701,7 +801,8 @@ def ask_ollama(user_text: str, model: str | None = None, compact: bool | None = 
     if not _REQUESTS_AVAILABLE or not USE_OLLAMA:
         return ""
     compact = OLLAMA_COMPACT_PROMPT if compact is None else compact
-    prompt = nova_tools.LLM_PROMPT.format(tools=nova_tools.llm_tool_list(compact), text=user_text)
+    tools = nova_tools.llm_tool_list(compact) + ("\n" + nova_hinglish.LLM_HINT if HINGLISH else "")
+    prompt = nova_tools.LLM_PROMPT.format(tools=tools, text=user_text)
     try:
         r = requests.post(
             OLLAMA_URL,
@@ -1233,6 +1334,11 @@ def decide_action(user_text: str) -> str:
     """Gemini -> Ollama -> rules -> keyword catch. Every tier is validated by the registry."""
     if len(re.sub(r"[^\w]", "", user_text or "")) < 2:
         return "do nothing"  # silence / noise: never ask the LLM to guess
+    if HINGLISH:
+        english = nova_hinglish.to_english(user_text)
+        if english != user_text:
+            print(f"🇮🇳 Hinglish -> {english!r}")
+            user_text = english
     # Fast path: exact command phrase ("scroll down", "open notepad") skips the LLM entirely
     fast = nova_tools.parse_action(_clean_command(user_text))
     if fast:
@@ -2190,6 +2296,7 @@ def main(event_callback=None):
     threading.Thread(target=warm_up_ollama, daemon=True).start()
     get_whisper_model()
     get_vad_model()
+    get_engine()
 
     active_mode = False
     emit('status', 'Awaiting Wake Word')
