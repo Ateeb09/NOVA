@@ -90,7 +90,7 @@ DEFAULT_CONFIG = {
     "use_keyword_catch": True,
     "keyword_min_length": 2,
     "api": {
-        "gemini_api_key": 'AIzaSyBOWXxubL4MnnDff6tx9mThURcz0y0WKR4',
+        "gemini_api_key": 'None',
         "use_gemini_llm": False,
         "gemini_model": "gemini-1.5-flash",
         "gemini_timeout_seconds": 30,
