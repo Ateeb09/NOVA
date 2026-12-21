@@ -5,6 +5,7 @@ env/
 .env
 *.wav
 *.png
+!docs/*.png
 config.json
 
 voices/

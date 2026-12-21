@@ -76,8 +76,8 @@ except Exception:
 CONFIG_PATH = Path(__file__).parent / "config.json"
 DEFAULT_CONFIG = {
     "wake_word": "nova",
-    "ollama": {"url": "http://127.0.0.1:11434/api/generate", "model": "llama3:latest", "timeout_seconds": 20,
-               "keep_alive": "30m", "compact_prompt": False},
+    "ollama": {"url": "http://127.0.0.1:11434/api/generate", "model": "qwen2.5:3b", "timeout_seconds": 20,
+               "keep_alive": "30m", "compact_prompt": True},
     "audio": {
         "sample_rate": 16000,
         "duration_seconds": 5,
@@ -368,7 +368,7 @@ TTS_VOICES_DIR = Path(__file__).parent / _tts_cfg.get("voices_dir", "voices")
 TTS_SPEED = float(_tts_cfg.get("speed", 1.0))
 WHISPER_PROMPT = nova_hinglish.WHISPER_HINT if HINGLISH else None
 OLLAMA_KEEP_ALIVE = config["ollama"].get("keep_alive", "30m")
-OLLAMA_COMPACT_PROMPT = bool(config["ollama"].get("compact_prompt", False))
+OLLAMA_COMPACT_PROMPT = bool(config["ollama"].get("compact_prompt", True))
 LAST_OLLAMA_STATS: dict = {}   # timing breakdown of the last Ollama call (for bench_intent.py)
 VAD_ENABLED = bool(config["audio"].get("vad", True))
 VAD_ENGINE = config["audio"].get("vad_engine", "silero")

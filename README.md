@@ -1,120 +1,207 @@
-# Local Voice-Controlled Intelligent Agent (CUA)
+# NOVA: offline voice assistant for Windows
 
-Offline voice-controlled task automation for your computer using **agentic AI**. Say a wake word, then speak commands to control apps, mouse, keyboard, screen, volume, and windows—all running locally without cloud APIs.
+NOVA controls your computer by voice, in **English and Hinglish**, without sending anything to the cloud.
+Speech recognition, intent understanding, and the voice reply all run locally on a laptop CPU.
 
-## Features
+> “Nova, youtube pe lofi gaane chalao” → opens YouTube and searches *lofi songs*, within about 2 seconds of you finishing the sentence.
 
-- **Wake word**: Say **"nova"** then your command (or **"stop nova"** to interrupt).
-- **Fully offline**: Speech-to-text (Whisper), optional LLM (Ollama), TTS (pyttsx3), OCR (Tesseract), and automation (pyautogui) run on your machine.
-- **Robust Noise Handling**: Advanced audio preprocessing that dynamically normalizes extremely quiet microphones and accurately tracks the ambient noise floor to prevent missed commands or false triggers.
-- **Fuzzy Intent Matching (Keyword Catch)**: Even if the full sentence isn't parsed perfectly or Ollama is offline, the agent will catch critical keywords to execute commands reliably.
-- **System-Wide Control**: Execute arbitrary Windows terminal commands seamlessly with a built-in voice confirmation safety layer.
-- **Wide task set**:
-  - **Apps**: Open Notepad, Chrome, Edge, File Explorer, Calculator, Task Manager, Settings, cmd, default shortcuts (ChatGPT, Teams, Outlook), etc.
-  - **Smart App Fallback**: If an app is not configured in `config.json` shortcuts (e.g. WhatsApp, VLC, Excel), it automatically searches the Windows Start Menu and launches it.
-  - **Browser**: YouTube search, Google search, open any URL. Automatically launches Chrome fully maximized for the best viewing experience.
-  - **Mouse**: Click center, move left/right, double click, right click, scroll up/down/left/right.
-  - **Keyboard**: Type text, copy/paste/cut/undo. Robustly handles both single keys (`press key F5`) and complex hotkeys (`press keys alt tab`) without strict grammar requirements.
-  - **Windows**: Close, minimize, maximize, snap left/right, virtual desktops.
-  - **Screen**: Read screen (OCR), take screenshot.
-  - **Volume & Media**: Volume up/down, mute/unmute, play/pause, next/previous track.
-  - **System**: Lock computer, sleep, shutdown, restart, time/date checking.
-  - **Terminal**: Run specific shell/powershell commands ("run command X"). Requires voice confirmation ("yes" / "confirm") before execution.
-  - **Repeat**: "Repeat last action".
-  - **Microphone**: "Calibrate mic" to adjust noise floor detection.
+![NOVA dashboard](docs/dashboard-light.png)
 
-## Requirements
+---
 
-- **Python 3.8+**
-- **Microphone** (default device used unless configured)
-- **Tesseract OCR** (optional, for "read screen"): [Tesseract installer](https://github.com/UB-Mannheim/tesseract/wiki)
-- **Ollama** (optional, for natural-language understanding): [Ollama](https://ollama.ai) with a model such as `llama3:latest`
-- **Gemini API** (optional, for better understanding): set an API key to use Gemini LLM for better intent understanding
+## What it can do
 
-## Setup
+| Area | Examples |
+|---|---|
+| Apps | “open notepad”, “whatsapp kholo”, “open app vlc” (any installed app) |
+| Browser | “search google for weather in bangalore”, “youtube pe arijit ke gaane chalao”, “go back”, “new tab” |
+| Typing & clipboard | “type hello world”, “hello world likho”, “press control c”, “copy”, “paste” |
+| Mouse & windows | “scroll down”, “neeche scroll karo”, “snap window left”, “minimize window” |
+| Media & volume | “volume badhao”, “mute”, “next track”, “play pause” |
+| Screen | “read screen” (OCR, read aloud), “screenshot lo” |
+| Files | “create file notes.txt”, “create folder photos” (on the Desktop) |
+| System | “lock computer”, “what's the time”, “time kya hai” |
+| Guarded actions | shutdown, restart, sleep, delete file/folder, run command, WhatsApp message: **always ask for a spoken “yes” first** |
 
-1. **Clone or copy** this folder.
+80 actions in total, all defined in one registry ([`nova_tools.py`](nova_tools.py)).
 
-2. **Create a virtual environment** (recommended):
-   ```bash
-   python -m venv venv
-   venv\Scripts\activate
-   ```
+---
 
-3. **Install dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   ```
+## How it works
 
-4. **Install Tesseract** (optional):  
-   Install from the link above and set the path in `config.json` under `paths.tesseract` if different from the default.
+```mermaid
+flowchart TD
+    MIC([Microphone]) --> VAD["Silero VAD<br/>records only while you speak"]
+    VAD --> STT["faster-whisper (int8)<br/>+ Hinglish prompt"]
+    STT --> WAKE{"Wake word<br/>'nova'?"}
+    WAKE -- no --> MIC
+    WAKE -- yes --> HING["Hinglish normalizer<br/>'notepad kholo' → 'open notepad'"]
 
-5. **Install Ollama** (optional):  
-   Install Ollama, run `ollama pull llama3` (or another model), and start Ollama. If Ollama is not running, the agent uses rule-based commands and keyword matching only.
+    subgraph INTENT["Intent: fastest tier that answers wins"]
+        direction LR
+        FAST["1. Exact command<br/>(instant)"] --> RULES["2. Rules for short commands<br/>(instant)"]
+        RULES --> LLM["3. Local LLM via Ollama<br/>qwen2.5:3b, JSON-schema output"]
+        LLM --> KW["4. Keyword catch<br/>(safe actions only)"]
+    end
 
-6. **Configure** (optional):  
-   Edit `config.json` to change wake word, audio duration, noise profile settings, paths, and custom app shortcuts.
+    HING --> FAST
+    KW --> REG["Tool registry<br/>validates name + arguments"]
+    REG --> GATE{"Risky action?"}
+    GATE -- yes --> CONFIRM["Ask: 'Are you sure?'<br/>needs spoken yes"]
+    GATE -- no --> EXEC
+    CONFIRM -- yes --> EXEC["Execute<br/>pyautogui · subprocess · OCR · pycaw"]
+    EXEC --> TTS["Piper TTS<br/>natural offline voice"]
+    EXEC --> UI["Web dashboard<br/>live events (SSE)"]
+```
 
-7. **Use Gemini for better understanding** (optional):  
-   Get a [Gemini API key](https://aistudio.google.com/app/apikey). In `config.json` under `api` set `gemini_api_key` to your key, then set `use_gemini_llm` to `true`.
+**Design choices**
 
-## Usage
+- **Everything goes through the registry.** No tier, not even the LLM, can run an action that isn't registered, and every argument is validated. File names with `..` or slashes are rejected, so “delete folder ..” cannot reach outside the Desktop.
+- **The LLM is the slow path, not the default.** Exact phrases and short commands are matched instantly. Only longer, natural sentences go to the local model.
+- **No code generation.** An earlier version executed Python written by the LLM; that was removed. Commands NOVA can't handle are logged to `unknown_commands.log`, which becomes the backlog of tools to add.
+- **Every stage degrades gracefully.** No Silero → energy-based VAD. faster-whisper fails → openai-whisper. No Piper voice → pyttsx3. Ollama down → rules and keywords.
 
-You can run the agent in two ways:
+---
 
-### 1. Web Dashboard & Widget (Recommended)
-Launch the full-stack web application, which provides a cyberpunk-themed dashboard and a floating, draggable widget.
-```bash
+## Performance
+
+Measured on a Windows 11 laptop (Intel, CPU-only inference).
+
+### Speech to action
+
+| Stage | Before | After | What changed |
+|---|---|---|---|
+| Recording | fixed 5.0 s window | ends ~0.7 s after you stop | Silero VAD. On a sample command it kept **1.7 s of a 5.0 s** recording |
+| Speech-to-text | openai-whisper | **1.25–1.47 s** | faster-whisper `small`, int8, audio passed in memory |
+| Intent (long sentences) | 4.5–6.3 s | **0.95 s** median | qwen2.5:3b + compact prompt + `127.0.0.1` fix |
+| Intent (short commands) | 4.5 s | **~0 s** | exact match / rules skip the LLM |
+
+Every command prints its own timing line (speech-to-text, intent, action and total), so you can check these numbers on your own machine.
+
+### Choosing the intent model
+
+`python bench_intent.py` runs 15 natural commands (including 2 that must be rejected) through each local model:
+
+| Model | Prompt | Accuracy | Median latency |
+|---|---|---|---|
+| llama3 8B | full | **15/15** | 2.94 s |
+| **qwen2.5:3b** (default) | compact | **14/15** | **0.95 s** |
+| qwen2.5:3b | full | 12/15 | 1.00 s |
+| llama3 8B | compact | 13/15 | 3.12 s |
+| gemma3:1b | full | 6/15 | – |
+
+qwen2.5:3b is 3× faster than llama3, and its one miss (“tell me a joke” → a Google search) is harmless.
+
+### A 2-second bug worth knowing about
+
+The benchmark also reports Ollama's own timings, and they didn't add up: the model needed about 0.4 s, but each call took 3.3 s.
+The cause was `localhost`. On Windows, Python tries IPv6 (`::1`) first, Ollama listens only on IPv4, and every request waited about 2 s for the fallback:
+
+| URL | Time per request |
+|---|---|
+| `http://localhost:11434` | 2.03 s |
+| `http://127.0.0.1:11434` | 0.01 s |
+
+---
+
+## Safety
+
+![NOVA asking for confirmation before a shutdown](docs/dashboard-confirm.png)
+
+| Protection | Details |
+|---|---|
+| Spoken confirmation | shutdown, restart, sleep, deletes, shell commands, WhatsApp messages |
+| Whole-word yes/no | “yesterday” isn't a yes; “nahi” isn't a “ha” |
+| No accidental triggers | misheard single words can never shut down, delete, close a window or run a command |
+| Argument validation | URLs, key names, file names (no path traversal), length limits |
+| No `exec()` | LLM output is data, never code |
+| Local only | the dashboard listens on `127.0.0.1`; API keys come from environment variables |
+
+---
+
+## Quick start
+
+**Requirements:** Windows 10/11, Python 3.10+, a microphone, [Ollama](https://ollama.com).
+
+```powershell
+git clone https://github.com/Ateeb09/NOVA.git
+cd NOVA
+pip install -r requirements.txt
+
+ollama pull qwen2.5:3b
+python -m piper_tts.download_voices en_US-lessac-medium --download-dir voices
+```
+
+Run with the dashboard (recommended):
+
+```powershell
 python web_app.py
 ```
-- Open `http://127.0.0.1:5000` in your browser.
-- Use the **WIDGET MODE** button to minimize the dashboard into a floating, draggable orb that stays out of your way.
 
-### 2. Terminal Mode
-Run the main agent purely in the terminal:
-```bash
-python voice_agent.py
+Then open http://127.0.0.1:5000. Or run in the terminal only: `python voice_agent.py`.
+
+**Using it:** say **“nova”** and your command (“nova, open notepad”). NOVA stays in listening mode for follow-ups.
+Say **“stop listening”** to pause, and **“stop nova”** to quit. You can also type commands in the dashboard.
+
+Optional: [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) for “read screen”.
+
+---
+
+## Configuration
+
+NOVA runs with built-in defaults. To change them, create `config.json` (it's git-ignored). Common settings:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `wake_word` | `"nova"` | Phrase that wakes NOVA |
+| `ollama.model` | `"qwen2.5:3b"` | Local model for intent |
+| `ollama.compact_prompt` | `true` | Shorter prompt; faster on CPU |
+| `whisper_model` | `"small"` | `tiny` / `base` / `small` / `medium` |
+| `stt_language` | `"en"` | `"en"` (with Hinglish hint) or `"auto"` |
+| `hinglish` | `true` | Understand Hinglish commands |
+| `audio.silence_ms` | `700` | Silence that ends a command |
+| `tts.engine` | `"piper"` | `"piper"` or `"pyttsx3"` |
+| `tts.speed` | `1.0` | Voice speed |
+| `app_shortcuts` | ChatGPT, Teams, Outlook | Voice shortcuts to URLs or `.exe` paths |
+
+---
+
+## Project structure
+
+```
+voice_agent.py      Main loop: VAD → STT → intent → registry → execute → TTS
+nova_tools.py       Tool registry: 80 actions, risk levels, argument validation, LLM schema
+nova_hinglish.py    Hinglish → English command rules + Whisper prompt
+web_app.py          Flask dashboard: live events (SSE), typed commands, settings
+templates/, static/ Dashboard UI (no internet needed)
+bench_intent.py     Intent model benchmark: accuracy + latency breakdown
+test_nova.py        51 tests (hardware mocked; runs anywhere in ~3 s)
 ```
 
-1. Wait for **"Speak now..."**.
-2. Say the wake word **"nova"** followed by your command, e.g.:
-   - *"nova, open Notepad"*
-   - *"nova, type text Hello world"*
-   - *"nova, scroll down"*
-   - *"nova, read screen"*
-   - *"nova, run command ping google.com"*
-   - *"nova, calibrate mic"*
-   - *"stop nova"* to cancel.
-3. The agent will perform the action and speak the result. Press **Ctrl+C** to exit.
+## Tests and benchmarks
 
-## Configuration (`config.json`)
+```powershell
+python test_nova.py        # 51 tests: intents, Hinglish, safety, VAD, TTS, dashboard
+python bench_intent.py     # compare Ollama models on your machine
+```
 
-| Key | Description |
-|-----|-------------|
-| `wake_word` | Phrase to activate the agent (default: `"nova"`). |
-| `stop_wake_word` | Phrase to stop / interrupt the agent (default: `"stop nova"`). |
-| `ollama.url` / `.model` | Ollama API URL and Model name (e.g. `llama3:latest`). |
-| `audio.sample_rate` | Recording sample rate (16000 recommended for Whisper). |
-| `audio.preprocess_audio` | Enables noise gate and high-pass filtering (default: `true`). |
-| `audio.auto_calibrate_on_startup`| Auto-calibrate mic noise floor on startup (default: `false`). |
-| `use_keyword_catch` | Enable fuzzy keyword intent matching (default: `true`).|
-| `app_shortcuts` | Custom voice shortcuts mapped to URLs or executable paths. |
-| `paths.*` | Paths to apps like `chrome`, `edge`, and `tesseract`. |
-| `whisper_model` | Whisper model: `tiny`, `base`, `small`, `medium`, `large` (default: `small`). |
-| `use_ollama` | If `false`, only rule-based and keyword catch commands are used. |
-| `api.gemini_api_key` | Gemini API key (Leave `null` for no cloud). |
+The tests cover intent routing, Hinglish rules, false positives (“i think so” must do nothing),
+path traversal, confirmation gates, VAD on a real recording, and that every registered tool has a handler.
 
-## Offline-Only Mode
+---
 
-- **Without Ollama**: Set `"use_ollama": false` in `config.json`. The agent will rely on strict rules and fuzzy keyword matching for commands offline.
-- **With Ollama**: Run `ollama serve` and pull a model. The agent will use the LLM to better understand intent.
+## Roadmap
 
-## Project Structure
+- [ ] **Screen understanding:** Windows UI Automation to click buttons and fill fields by name (“click Send”)
+- [ ] **Multi-step tasks:** plan → act → check the screen → continue
+- [ ] Custom “nova” wake-word model (openWakeWord)
+- [ ] Hindi voice replies
+- [ ] One-click installer and tray app
 
-- **voice_agent.py** – Main loop: wake word → Audio Preprocessing → STT → intent (Gemini/Ollama/rules/keywords) → execute action → TTS.
-- **config.json** – Settings, thresholds, and paths.
-- **requirements.txt** – Python dependencies.
+## Tech stack
+
+Python · faster-whisper · Silero VAD · Ollama (qwen2.5:3b) · Piper TTS · Flask + Server-Sent Events · pyautogui · Tesseract OCR · pycaw
 
 ## License
 
-Use for your minor project as needed.
+MIT
