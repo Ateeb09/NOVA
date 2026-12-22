@@ -896,6 +896,12 @@ def rule_based_intent(text: str) -> str:
     if not t or len(t) < 2:
         return "do nothing"
 
+    # Websites first: "open youtube.com" opens the site, it is not a YouTube search
+    m_site = re.match(r"^(?:open|go to|visit)\s+(?:website\s+)?((?:https?://)?[\w\-]+(?:\.[\w\-]+)*\.(?:com|in|org|net|io|dev|ai|co|edu|gov|me|app|tv|info|xyz|gg|ly)(?:/\S*)?)$", t.rstrip("."))
+    if m_site:
+        url = m_site.group(1)
+        return f"open url {url if url.startswith('http') else 'https://' + url}"
+
     # Files and Folders (Must be before apps so 'file' doesn't trigger 'open files')
     t_clean = re.sub(r"[^\w\s.\-]", "", t).rstrip(".").strip()  # keep file extensions
     if t_clean.startswith("create file "):
@@ -972,6 +978,7 @@ def rule_based_intent(text: str) -> str:
     # Browser
     if (_has(t, "google") or _has(t, "chrome")) and (_has(t, "search") or _has(t, "find")):
         q = re.sub(r"^(.*?)(search|find)\s+(for\s+)?", "", t, flags=re.I)
+        q = re.sub(r"^(?:on\s+)?(?:google|chrome)\s+(?:for\s+)?", "", q, flags=re.I)
         q = re.sub(r"\s+(on|in)\s+(google|chrome).*$", "", q, flags=re.I).strip()
         if q:
             return f"google search {q}"
@@ -1201,6 +1208,8 @@ def normalize_decision_action(decision: str, user_text: str = "") -> str:
     d = (decision or "").strip().lower()
     if not d:
         return "do nothing"
+    if d.startswith("open url "):
+        return d  # a website (e.g. youtube.com) is not a YouTube search
 
     if "youtube" in d:
         if d.startswith("youtube search "):

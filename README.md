@@ -14,7 +14,7 @@ Speech recognition, intent understanding, and the voice reply all run locally on
 | Area | Examples |
 |---|---|
 | Apps | “open notepad”, “whatsapp kholo”, “open app vlc” (any installed app) |
-| Browser | “search google for weather in bangalore”, “youtube pe arijit ke gaane chalao”, “go back”, “new tab” |
+| Browser | “search google for weather in bangalore”, “youtube pe arijit ke gaane chalao”, “open youtube.com”, “go back”, “new tab” |
 | Typing & clipboard | “type hello world”, “hello world likho”, “press control c”, “copy”, “paste” |
 | Mouse & windows | “scroll down”, “neeche scroll karo”, “snap window left”, “minimize window” |
 | Media & volume | “volume badhao”, “mute”, “next track”, “play pause” |
@@ -23,7 +23,8 @@ Speech recognition, intent understanding, and the voice reply all run locally on
 | System | “lock computer”, “what's the time”, “time kya hai” |
 | Guarded actions | shutdown, restart, sleep, delete file/folder, run command, WhatsApp message: **always ask for a spoken “yes” first** |
 
-80 actions in total, all defined in one registry ([`nova_tools.py`](nova_tools.py)).
+81 actions in total, all defined in one registry ([`nova_tools.py`](nova_tools.py)).
+125 tested phrases (99 English, 26 Hinglish) work even with the LLM switched off; with Ollama running, other wordings work too.
 
 ---
 
@@ -170,7 +171,7 @@ NOVA runs with built-in defaults. To change them, create `config.json` (it's git
 
 ```
 voice_agent.py      Main loop: VAD → STT → intent → registry → execute → TTS
-nova_tools.py       Tool registry: 80 actions, risk levels, argument validation, LLM schema
+nova_tools.py       Tool registry: 81 actions, risk levels, argument validation, LLM schema
 nova_hinglish.py    Hinglish → English command rules + Whisper prompt
 web_app.py          Flask dashboard: live events (SSE), typed commands, settings
 templates/, static/ Dashboard UI (no internet needed)
